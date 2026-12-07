@@ -16,7 +16,8 @@
 
 #include "Handler.h"
 #include "Types.h"
-
+#include <cmath>
+#include "Timer.h"
 namespace Minotaur {
 
   class LinearFunction;
@@ -27,10 +28,8 @@ namespace Minotaur {
     RecipHandler(EnvPtr env, ProblemPtr problem);
     ~RecipHandler();
 
-    /**
-     * Register y = 1/x with the handler.
-     * sense: 'E' (y = 1/x), 'L' (y >= 1/x), 'G' (y <= 1/x)
-     */
+    /// Register y = 1/x (equality only). The last argument is ignored and
+    /// kept only so that existing callers (Transformer) compile unchanged.
     void addConstraint(ConstraintPtr newcon, ConstVariablePtr ivar,
                        ConstVariablePtr ovar, char sense = 'E');
 
@@ -77,14 +76,15 @@ namespace Minotaur {
       ConstVariablePtr ov;       ///< Output variable y
       VariablePtr riv;           ///< Relaxation var for x
       VariablePtr rov;           ///< Relaxation var for y
-      char sense;                ///< 'L','G','E'
       ConstraintPtr secCon;      ///< Secant (chord) row
       ConstraintVector linCons;  ///< Three tangent rows
+      double lastLb;             ///< bounds of x the rows were last written with
+      double lastUb;
 
       RecipCons(ConstraintPtr newcon, ConstVariablePtr ivar,
-                ConstVariablePtr ovar, char s)
-        : con(newcon), iv(ivar), ov(ovar), riv(0), rov(0), sense(s),
-          secCon(0), linCons(3)
+                ConstVariablePtr ovar)
+        : con(newcon), iv(ivar), ov(ovar), riv(0), rov(0),
+          secCon(0), linCons(3), lastLb(NAN), lastUb(NAN)
       {
       }
     };
@@ -94,8 +94,9 @@ namespace Minotaur {
     typedef RecipConsVec::iterator RecipConsIter;
 
     struct SepaStats {
-      int iters;        ///< Number of times separate called
-      int tangentcuts;  ///< Number of tangent cuts added
+      UInt iters;        ///< Number of times separate was called
+      UInt tangentcuts;  ///< Number of tangent cuts added
+      SepaStats() : iters(0), tangentcuts(0) {}
     };
 
     struct RecipPresolveStats {
@@ -108,11 +109,18 @@ namespace Minotaur {
     static const std::string me_;
     RecipPresolveStats pStats_;
     SepaStats sStats_;
+    double LBd_;    ///< |x| below this is "at the pole" (assumes |y| <= 1/LBd_)
+    double UBd_;    ///< |bound| above this counts as infinite
+    double tMin_;   ///< tangent points are kept in [tMin_, tMax_] (numerics)
+    double tMax_;
     double eTol_;   ///< violation tolerance (feasibility, branching, cuts)
     double vTol_;   ///< lb and ub closer than this are treated as equal
     ProblemPtr p_;
     LoggerPtr log_;
-
+    const Timer *timer_;   ///< shared timer from Environment
+    double relTime_;       ///< time in relaxInitInc + relaxNodeInc
+     /// Range [lo, hi] of 1/t over t in [l, u]; false if t = 0 is the only value
+    bool recipRange_(double l, double u, double &lo, double &hi) const;
     // Tangent cut at the current point (if violated)
     void addCut_(VariablePtr x, VariablePtr y, double xval, double yval,
                  RelaxationPtr rel, bool &ifcuts);

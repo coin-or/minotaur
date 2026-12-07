@@ -1,4 +1,4 @@
-////
+//
 //     Minotaur -- It's only 1/2 bull
 //
 //     (C)opyright 2010 - 2025 The Minotaur Team.
@@ -10,6 +10,7 @@
  * \author Neeraj Kumar, IIT Bombay
  */
 
+#include <cassert>
 #include <cmath>
 #include <iostream>
 #include <algorithm>
@@ -25,22 +26,23 @@
 #include "Node.h"
 #include "Relaxation.h"
 #include "SolutionPool.h"
+#include "Timer.h"
 #include "Variable.h"
 
 using namespace Minotaur;
 
 const std::string AbsHandler::me_ = "AbsHandler: ";
 
-namespace {
-const double kBig = 1e15;   // |bound| above this counts as infinite
-}
-
 AbsHandler::AbsHandler(EnvPtr env, ProblemPtr problem)
-  : pStats_(),
+  : bStats_(),
+    pStats_(),
+    UBd_(1e15),
     eTol_(1e-5),
     vTol_(1e-6),
     p_(problem),
-    log_(env->getLogger())
+    log_(env->getLogger()),
+    timer_(env->getTimer()),
+    relTime_(0.0)
 {
 }
 
@@ -54,9 +56,9 @@ AbsHandler::~AbsHandler()
 void AbsHandler::addConstraint(ConstraintPtr newcon, ConstVariablePtr ivar,
                                ConstVariablePtr ovar, char sense)
 {
+  assert(sense == 'E');   // transformed problem has only equalities
   Handler::addConstraint(newcon);
-  consd_.push_back(new AbsCons(newcon, (VariablePtr) ivar, (VariablePtr) ovar,
-                               sense));
+  consd_.push_back(new AbsCons(newcon, ivar, ovar, sense));
 }
 
 void AbsHandler::addLin_(AbsCons &cd, RelaxationPtr rel)
@@ -71,27 +73,37 @@ void AbsHandler::addLin_(AbsCons &cd, RelaxationPtr rel)
 
 void AbsHandler::addSecant_(AbsCons &cd, RelaxationPtr rel)
 {
-  double a = cd.riv->getLb(), b = cd.riv->getUb();
-  double m = 0.0, c = INFINITY;   // y - m*x <= c; c = inf: free row
+  double rlb = cd.riv->getLb(), rub = cd.riv->getUb();
 
-  // Only the y <= |x| side (sense E/G) needs an upper bound.
-  if (cd.sense != 'L') {
-    if (a >= 0.0) {                         // |x| = x: y <= x, exact
-      m = 1.0;
-      c = 0.0;
-    } else if (b <= 0.0) {                  // |x| = -x: y <= -x, exact
-      m = -1.0;
-      c = 0.0;
-    } else if (a > -kBig && b < kBig) {     // straddles 0: chord
-      m = (a + b) / (b - a);
-      c = -2.0 * a * b / (b - a);
-    } else if (a > -kBig) {                 // b = inf: slope-1 line through (a,|a|)
-      m = 1.0;
-      c = -2.0 * a;
-    } else if (b < kBig) {                  // a = -inf: slope -1 line through (b,b)
-      m = -1.0;
-      c = 2.0 * b;
-    }
+  // skip only if each bound is unchanged, or tightened by at most eTol_.
+  // The tolerance is used only while x straddles 0: once x is on one side,
+  // the row y <= +-x must be written so that the relaxation is exact.
+  double tol = (rlb < 0.0 && rub > 0.0) ? eTol_ : 0.0;
+  if (cd.secCon &&
+      (rlb == cd.lastLb || (rlb > cd.lastLb && rlb - cd.lastLb <= tol)) &&
+      (rub == cd.lastUb || (rub < cd.lastUb && cd.lastUb - rub <= tol))) {
+    return;
+  }
+  cd.lastLb = rlb;
+  cd.lastUb = rub;
+
+  double a = rlb, b = rub;
+  double m = 0.0, lb = -INFINITY, ub = INFINITY;
+  bool pos = (a >= 0.0), neg = (b <= 0.0);
+
+  // y = |x| is convex: x >= 0: y <= x; x <= 0: y <= -x; else chord
+  if (pos || neg) {
+    m = pos ? 1.0 : -1.0;
+    ub = 0.0;
+  } else if (a > -UBd_ && b < UBd_) {   // y = ((a + b)x - 2ab)/(b - a)
+    m = (a + b) / (b - a);
+    ub = -2.0 * a * b / (b - a);
+  } else if (a > -UBd_) {               // unbounded above: slope 1 through (a,|a|)
+    m = 1.0;
+    ub = -2.0 * a;
+  } else if (b < UBd_) {                // unbounded below: slope -1 through (b,b)
+    m = -1.0;
+    ub = 2.0 * b;
   }
 
   LinearFunctionPtr lf = (LinearFunctionPtr) new LinearFunction();
@@ -100,37 +112,52 @@ void AbsHandler::addSecant_(AbsCons &cd, RelaxationPtr rel)
     lf->addTerm(cd.riv, -m);
   }
   if (cd.secCon) {
-    rel->changeConstraint(cd.secCon, lf, -INFINITY, c);
+    rel->changeConstraint(cd.secCon, lf, lb, ub);
   } else {
-    cd.secCon = rel->newConstraint((FunctionPtr) new Function(lf), -INFINITY, c);
+    cd.secCon = rel->newConstraint((FunctionPtr) new Function(lf), lb, ub);
+  }
+}
+
+void AbsHandler::relaxAbs_(AbsCons &cd, RelaxationPtr rel, bool init)
+{
+  if (init) {
+    cd.riv = rel->getVariable(cd.iv->getIndex());
+    cd.rov = rel->getVariable(cd.ov->getIndex());
+    cd.lastLb = cd.lastUb = NAN;
+    if (cd.riv->getLb() <= -UBd_) ++bStats_.dlb;   // infinite
+    if (cd.riv->getUb() >= UBd_) ++bStats_.dub;
+  }
+  addSecant_(cd, rel);        // created at root, overwritten at later nodes
+  if (init) {
+    // if (cd.sense != 'G')   // not required: only equalities
+    addLin_(cd, rel);         // y >= +-x: global, exact
   }
 }
 
 void AbsHandler::relaxInitInc(RelaxationPtr rel, SolutionPool *, bool *is_inf)
 {
+  double stime = timer_->query();
   for (AbsConsIter it = consd_.begin(); it != consd_.end(); ++it) {
-    AbsCons &cd = **it;
-    cd.riv = rel->getVariable(cd.iv->getIndex());
-    cd.rov = rel->getVariable(cd.ov->getIndex());
-    if (cd.sense != 'G') {   // y >= |x| is needed for E/L only
-      addLin_(cd, rel);
-    }
-    addSecant_(cd, rel);
+    relaxAbs_(**it, rel, true);
   }
   *is_inf = false;
+  relTime_ += timer_->query() - stime;
 }
 
 void AbsHandler::relaxNodeInc(NodePtr, RelaxationPtr rel, bool *is_infeasible)
 {
+  double stime = timer_->query();
   for (AbsConsIter it = consd_.begin(); it != consd_.end(); ++it) {
-    addSecant_(**it, rel);
+    relaxAbs_(**it, rel, false);
   }
   *is_infeasible = false;
+  relTime_ += timer_->query() - stime;
 }
 
 double AbsHandler::getViol_(const AbsCons &cd, const DoubleVector &x) const
 {
-  // x on one side of 0: |x| is linear, relaxation is exact, nothing to branch on
+  // x on one side of 0: |x| is linear and the relaxation (y >= +-x, y <= +-x)
+  // is exact, nothing to branch on
   if (cd.riv->getLb() >= 0.0 || cd.riv->getUb() <= 0.0) {
     return 0.0;
   }
@@ -148,21 +175,28 @@ double AbsHandler::getViol_(const AbsCons &cd, const DoubleVector &x) const
 bool AbsHandler::isFeasible(ConstSolutionPtr sol, RelaxationPtr, bool &,
                             double &inf_meas)
 {
-  bool isfeas = true;
   const double *primal = sol->getPrimal();
   DoubleVector x(primal, primal + p_->getNumVars());
-
+  bool isfeas = true;
   inf_meas = 0.0;
+
   for (AbsConsIter it = consd_.begin(); it != consd_.end(); ++it) {
     double viol = getViol_(**it, x);
     if (viol > eTol_) {
       isfeas = false;
       inf_meas += viol;
+#if SPEW
+      log_->msgStream(LogDebug1) << me_ << "Abs constraint violated: ";
+      (*it)->con->write(log_->msgStream(LogDebug1));
+      log_->msgStream(LogDebug1) << " | Violation = " << viol << std::endl;
+#endif
     }
   }
   return isfeas;
 }
 
+// No cuts: the relaxation is exact once x is on one side of 0, and branching
+// at 0 is the only way to get there.
 void AbsHandler::separate(ConstSolutionPtr, NodePtr, RelaxationPtr,
                           CutManager *, SolutionPoolPtr, ModVector &,
                           ModVector &, bool *sol_found, SeparationStatus *)
@@ -259,18 +293,16 @@ Branches AbsHandler::getBranches(BrCandPtr cand, DoubleVector &,
 
 bool AbsHandler::propAbsBnds_(AbsConsPtr cd, bool *changed)
 {
-  VariablePtr x = cd->iv, y = cd->ov;
+  ConstVariablePtr x = cd->iv, y = cd->ov;
 
-  // bounds can be propagated only through the equality
-  if (cd->sense != 'E') {
-    return false;
-  }
+  // bounds can be propagated only through the equality (always the case)
+  // if (cd->sense != 'E') { return false; }
 
   // x -> y: y in [dist(0, [xlb,xub]), max(|xlb|,|xub|)]
   double xlb = x->getLb(), xub = x->getUb();
   double lo = (xlb > 0.0) ? xlb : (xub < 0.0) ? -xub : 0.0;
   double hi = std::max(std::fabs(xlb), std::fabs(xub));
-  if (updatePBnds_(y, lo, hi, changed) < 0) {
+  if (updatePBnds_((VariablePtr) y, lo, hi, changed) < 0) {
     return true;
   }
 
@@ -284,7 +316,7 @@ bool AbsHandler::propAbsBnds_(AbsConsPtr cd, bool *changed)
   if (xub < ylb) {
     hi = std::min(hi, -ylb);
   }
-  return updatePBnds_(x, lo, hi, changed) < 0;
+  return updatePBnds_((VariablePtr) x, lo, hi, changed) < 0;
 }
 
 int AbsHandler::updatePBnds_(VariablePtr p, double newlb, double newub,
@@ -316,16 +348,24 @@ int AbsHandler::updatePBnds_(VariablePtr p, double newlb, double newub,
   return 0;
 }
 
-SolveStatus AbsHandler::presolve(PreModQ *, bool *changed, Solution **)
+bool AbsHandler::varBndsFromCons_(bool *changed)
 {
-  ++pStats_.iters;
-  *changed = false;
   for (AbsConsIter it = consd_.begin(); it != consd_.end(); ++it) {
     if (propAbsBnds_(*it, changed)) {
-      return SolvedInfeasible;
+      return true;
     }
   }
-  return Finished;
+  return false;
+}
+
+SolveStatus AbsHandler::presolve(PreModQ *, bool *changed, Solution **)
+{
+  double stime = timer_->query();
+  ++pStats_.iters;
+  *changed = false;
+  bool inf = varBndsFromCons_(changed);
+  pStats_.time += timer_->query() - stime;
+  return inf ? SolvedInfeasible : Finished;
 }
 
 bool AbsHandler::presolveNode(RelaxationPtr, NodePtr, SolutionPoolPtr,
@@ -341,8 +381,22 @@ std::string AbsHandler::getName() const
 
 void AbsHandler::writeStats(std::ostream &out) const
 {
+  std::streamsize p = out.precision(6);
+
   out << me_ << "Statistics for presolve by AbsHandler:" << std::endl
-      << me_ << "Number of iterations           = " << pStats_.iters << std::endl
-      << me_ << "Number of abs constraints      = " << consd_.size() << std::endl
-      << me_ << "Times variables tightened      = " << pStats_.vBnd << std::endl;
+      << me_ << "Number of iterations            = " << pStats_.iters << std::endl
+      << me_ << "Number of abs constraints       = " << consd_.size() << std::endl
+      << me_ << "Times variables tightened       = " << pStats_.vBnd << std::endl
+      << me_ << "Time taken in presolve          = " << pStats_.time << std::endl;
+
+  out << me_ << "Statistics for relaxation by AbsHandler:" << std::endl
+      << me_ << "Time taken in relaxation        = " << relTime_ << std::endl
+      << me_ << "Constraints with default lb     = " << bStats_.dlb << std::endl
+      << me_ << "Constraints with default ub     = " << bStats_.dub << std::endl;
+  out.precision(p);
+  // not required: AbsHandler adds no cuts
+  // out << me_ << "Statistics for separation by AbsHandler:" << std::endl
+  //     << me_ << "Number of calls to separate     = " << sStats_.iters << std::endl
+  //     << me_ << "Number of tangent cuts added    = " << sStats_.tangentcuts << std::endl
+  //     << me_ << "Time taken in separation        = " << sStats_.time << std::endl;
 }

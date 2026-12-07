@@ -14,7 +14,6 @@
 
 #include <cmath>
 #include <iostream>
-#include <iomanip>
 #include "MinotaurConfig.h"
 #include "Branch.h"
 #include "BrVarCand.h"
@@ -25,15 +24,10 @@
 #include "LinMods.h"
 #include "Logger.h"
 #include "Node.h"
-#include "Objective.h"
-#include "Operations.h"
-#include "Option.h"
 #include "QuadraticFunction.h"
-#include "ProblemSize.h"
 #include "Relaxation.h"
 #include "SolutionPool.h"
 #include "Variable.h"
-//#define SPEW 1:
 
 using namespace Minotaur;
 
@@ -50,10 +44,12 @@ ExpHandler::ExpHandler(EnvPtr env, ProblemPtr problem)
     optCuts_(),
     aTol_(1e-6),
     rTol_(1e-6),
-    eTol_(1e-6),
+    eTol_(1e-8),
     vTol_(1e-6),
     p_(problem),
     log_(env->getLogger()),
+    timer_(0),
+    relTime_(0.0),
     tmpX_(),
     grad_()
 {
@@ -67,238 +63,120 @@ ExpHandler::~ExpHandler()
   }
 }
 
-void ExpHandler::initRelax_(ExpCons &cd,
-                              RelaxationPtr rel,
-                              DoubleVector &tmpX,
-                              DoubleVector &grad)
+// replaces initRelax_ and updateRelax_
+void ExpHandler::relaxExp_(ExpCons &cd, RelaxationPtr rel, bool init)
 {
-  // Get relaxation variables corresponding to original vars
-  cd.riv = rel->getVariable(cd.iv->getIndex());
-  cd.rov = rel->getVariable(cd.ov->getIndex());
-
-  ModVector mods; // not used, but kept for uniform interface
-
-  // Add secant
-  if (cd.sense == 'E' || cd.sense == 'L') {
-    addSecant_(cd, rel, tmpX, mods, /*init=*/true);
+  if (init) {
+    cd.riv = rel->getRelaxationVar(cd.iv);
+    cd.rov = rel->getRelaxationVar(cd.ov);
+    cd.secCon = 0;
+    cd.linCons.clear();
+    cd.lastLb = cd.lastUb = NAN;
   }
-
-  // Add linearizations
-  if (cd.sense == 'E' || cd.sense == 'G') {
-    addLin_(cd, rel, tmpX, grad, mods, /*init=*/true);
+  addSecant_(cd, rel);               // created at root, overwritten at later nodes
+  if (init) {
+    addLin_(cd, rel);                // tangents once at root; more via separate()
   }
 }
 
-void ExpHandler::updateRelax_(ExpCons &cd,
-                                RelaxationPtr rel,
-                                DoubleVector &tmpX,
-                                DoubleVector &grad,
-                                ModVector &mods)
+void ExpHandler::relaxInitInc(RelaxationPtr rel, SolutionPool *, bool *is_inf)
 {
-
-
-  // Add secant
-  if (cd.sense == 'E' || cd.sense == 'L') {
-    addSecant_(cd, rel, tmpX, mods, /*init=*/false);
-  }
-
-  // Add linearizations
-  if (cd.sense == 'E' || cd.sense == 'G') {
-    addLin_(cd, rel, tmpX, grad, mods, /*init=*/false);
-  }
-}
-
-
-double ExpHandler::getViol_(const ExpCons &cd,
-                              const DoubleVector &x) const
-{
- 
-
-  double fval = exp(x[cd.riv->getIndex()]);
-  double fhat=x[cd.rov->getIndex()];
-  double absViol = std::abs(fhat-fval); 
-  double relViol = 0.0;
-
-  
-  relViol = absViol;
-  if (std::fabs(fval) + absViol > 1.0) {
-    relViol = absViol / (std::fabs(fval) + absViol);
-  }
-  // log_->msgStream(LogDebug1) << me_ << "absolute viol "<<absViol << std::endl;
-
-  return relViol;
-}
-
-void ExpHandler::addLin_(ExpCons &cd,
-                         RelaxationPtr rel,
-                         DoubleVector &, // Kept for  compatibility
-                         DoubleVector &, // Kept for compatibility
-                         ModVector &,
-                         bool )
-{
-  ConstraintPtr cons;
-  double xlb, xub, margin, tmpxval;
-  double fxlbval, fxubval, dfxlbval, dfxubval;
-  double fxval, dfxval, rhs;
-  LinearFunctionPtr lf;
-  FunctionPtr f;
-  double xvals[3];
-  int i;
-
-  // DOMAIN BOUNDS 
-  xlb = std::max(cd.riv->getLb(), -1e6);
-  xub = std::min(cd.riv->getUb(), 700.0);
-  
-  if (xub - xlb < 1e-6) return;
-
-  // LINEARIZATION POINTS 
-  xvals[0] = xlb;
-  xvals[1] = xub;
-  xvals[2] = xlb + (xub - xlb) / 2.0; // Default midpoint
-
-  // For e^x, f(x) and f'(x) are the same value. Calculate once for endpoints.
-  fxlbval = std::exp(xlb);
-  dfxlbval = fxlbval; 
-  fxubval = std::exp(xub);
-  dfxubval = fxubval;
-
-  // Calculate intersection of endpoint tangents
-  if (dfxubval - dfxlbval > 1e-6) { 
-    tmpxval = (dfxubval * xub - dfxlbval * xlb + fxlbval - fxubval) / (dfxubval - dfxlbval);
-    margin  = (xub - xlb) * 0.05;
-    
-    // clamp the point strictly inside the 5% margins
-    xvals[2] = std::max(xlb + margin, std::min(xub - margin, tmpxval));
-  }
-
-  // CONSTRAINTS 
-  for (i = 0; i < 3; ++i) {
-    fxval  = std::exp(xvals[i]);
-    dfxval = fxval; // Derivative of e^x is e^x
-    rhs    = fxval - dfxval * xvals[i];
-
-    lf = (LinearFunctionPtr) new LinearFunction();
-    lf->addTerm(cd.rov, 1.0);
-    lf->addTerm(cd.riv, -dfxval);
-
-    f = (FunctionPtr) new Function(lf);
-    cons = rel->newConstraint(f, rhs, INFINITY);
-    cd.linCons.push_back(cons);
-
-#if SPEW
-    log_->msgStream(LogDebug1) << me_ << "Tangent added to the node for " 
-       << cd.rov->getName() << " = e^(" << cd.riv->getName() << ") at x=" << xvals[i] << std::endl;
-    cons->write(log_->msgStream(LogDebug1)); 
-#endif
-  }
-}
-void ExpHandler::addSecant_(ExpCons &cd,
-                            RelaxationPtr rel,
-                            DoubleVector &, // Kept for signature compatibility
-                            ModVector &mods,
-                            bool init)
-{
-  
-  double xlb, xub;
-  double fxlb, fxub, m, intercept;
-  LinearFunctionPtr lf;
-  FunctionPtr f;
-  LinConModPtr lcmod;
-
-  
-  xlb = cd.riv->getLb();
-  xub = cd.riv->getUb();
-
-  // No secant if the variable is unbounded 
-  // We use 1e15 as the standard "infinity" threshold in solver bounds
-  if (xlb <= -1e15 || xub >= 1e15) {
-    log_->msgStream(LogDebug1) << me_
-                               << "Cannot add secant -- bound is infinite"
-                               << std::endl;
-    return;
-  }
-
-  // Clamp to prevent overflow just in case the finite bounds are absurdly large
-
-  xub = std::min(xub, 700.0);
-
-  //   SECANT LINE ---
-    fxlb = std::exp(xlb);
-  fxub = std::exp(xub);
-
-  if (xub - xlb > 1e-6) {
-    m = (fxub - fxlb) / (xub - xlb);
-  } else {
-    m = 0.0;
-  }
-
-  intercept = fxlb - m * xlb;
-
-  //  CREATE OR MODIFY CONSTRAINT ---
-  //  secant line is an OVERESTIMATOR
-  // y <= m*x + intercept  -->  y - m*x <= intercept
-  lf = (LinearFunctionPtr) new LinearFunction();
-  lf->addTerm(cd.rov, 1.0);
-  lf->addTerm(cd.riv, -m);
-
-  if (init) { // If at the root node
-    f = (FunctionPtr) new Function(lf);
-    
-       cd.secCon = rel->newConstraint(f, -INFINITY, intercept);
-    
-#if SPEW
-    log_->msgStream(LogDebug1) << me_ << "Added new secant at root node for " 
-                               << cd.rov->getName() << " = e^(" << cd.riv->getName() << ")" << std::endl;
-    cd.secCon->write(log_->msgStream(LogDebug1));
-#endif
-
-  } else { // If not at root node, modify the constraint
-       rel->changeConstraint(cd.secCon, lf, -INFINITY, intercept); 
-    
-#if SPEW
-    log_->msgStream(LogDebug1) << me_ << "Modified secant at a node for " 
-                               << cd.rov->getName() << " = e^(" << cd.riv->getName() << ")" << std::endl;
-    cd.secCon->write(log_->msgStream(LogDebug1));
-#endif
-
-    lcmod = (LinConModPtr) new LinConMod(cd.secCon, lf, -INFINITY, intercept);
-    mods.push_back(lcmod);
-  }
-}
-void ExpHandler::relaxInitInc(RelaxationPtr rel,
-                              SolutionPool *,
-                              bool *is_inf)
-{
-  if (tmpX_.size() != p_->getNumVars()) {
-    tmpX_.assign(p_->getNumVars(), 0.0);
-  }
-  if (grad_.size() != p_->getNumVars()) {
-    grad_.assign(p_->getNumVars(), 0.0);
-  }
-
   for (ExpConsIter it = consd_.begin(); it != consd_.end(); ++it) {
-    initRelax_(**it, rel, tmpX_, grad_);
+    relaxExp_(**it, rel, true);
   }
-
   *is_inf = false;
 }
 
-void ExpHandler::relaxNodeInc(NodePtr node  ,
-                              RelaxationPtr rel ,
-                              bool *is_infeasible)
-{ 
-  ModVector mods;
-
+void ExpHandler::relaxNodeInc(NodePtr , RelaxationPtr rel, bool *is_infeasible)
+{
   for (ExpConsIter it = consd_.begin(); it != consd_.end(); ++it) {
-    (*it)->riv = rel->getVariable((*it)->iv->getIndex());
-    (*it)->rov = rel->getVariable((*it)->ov->getIndex());
-#if SPEW 
-    log_->msgStream(LogDebug1) << me_ << "Updating Exp relaxation for node " 
-                               << node->getId() << std::endl;
-# endif
-    updateRelax_(**it, rel, tmpX_, grad_, mods);
+    relaxExp_(**it, rel, false);
   }
   *is_infeasible = false;
+}
+
+
+
+void ExpHandler::addSecant_(ExpCons &cd, RelaxationPtr rel)
+{
+  double rlb = cd.riv->getLb(), rub = cd.riv->getUb();
+
+  if (cd.secCon &&
+      (rlb == cd.lastLb || (rlb > cd.lastLb && rlb - cd.lastLb <= bTol_)) &&
+      (rub == cd.lastUb || (rub < cd.lastUb && cd.lastUb - rub <= bTol_))) {
+    return;
+  }
+  cd.lastLb = rlb;
+  cd.lastUb = rub;
+
+  // free row if x is unbounded or outside the domain guards
+  double m = 0.0, ub = INFINITY;
+  if (rlb >= LBd_ && rub <= UBd_) {
+    if (rub - rlb > 1e-6) {
+      m  = (std::exp(rub) - std::exp(rlb)) / (rub - rlb);
+      ub = std::exp(rlb) - m * rlb;
+    } else {
+      ub = std::exp(rub);            // nearly fixed: flat row at the upper value
+    }
+  }
+
+  LinearFunctionPtr lf = (LinearFunctionPtr) new LinearFunction();
+  lf->addTerm(cd.rov, 1.0);
+  if (m != 0.0) lf->addTerm(cd.riv, -m);
+
+  if (cd.secCon) {
+    rel->changeConstraint(cd.secCon, lf, -INFINITY, ub);
+  } else {
+    cd.secCon = rel->newConstraint((FunctionPtr) new Function(lf), -INFINITY, ub);
+  }
+}
+
+ConstraintPtr ExpHandler::addTangent_(VariablePtr x, VariablePtr y, double x0,
+                                      RelaxationPtr rel)
+{
+  double d = std::exp(x0);
+  LinearFunctionPtr lf = (LinearFunctionPtr) new LinearFunction();
+  lf->addTerm(y, 1.0);
+  lf->addTerm(x, -d);
+  return rel->newConstraint((FunctionPtr) new Function(lf), d * (1.0 - x0), INFINITY);
+}
+
+
+void ExpHandler::addLin_(ExpCons &cd, RelaxationPtr rel)
+{
+  double a = std::max(cd.riv->getLb(), LBd_);
+  double b = std::min(cd.riv->getUb(), UBd_);
+  double pts[3] = {a, b, 0.5 * (a + b)};
+  int n = 1;                         // fixed variable: one tangent is enough
+
+  if (b - a > 1e-5) {
+    // third point: intersection of tangents at a and b, kept 5% inside
+    double d   = b - a;
+    double xi  = b - 1.0 + d / std::expm1(d);
+    double pad = 0.05 * d;
+    pts[2] = std::min(std::max(xi, a + pad), b - pad);
+    n = 3;
+  }
+  for (int i = 0; i < n; ++i) {
+    cd.linCons.push_back(addTangent_(cd.riv, cd.rov, pts[i], rel));
+  }
+}
+
+double ExpHandler::getViol_(const ExpCons &cd, const DoubleVector &x) const
+{
+  double xval = x[cd.riv->getIndex()];
+  double fhat = x[cd.rov->getIndex()];
+
+  if (cd.riv->getUb() - cd.riv->getLb() < vTol_) return 0.0;  // fixed x (was in isFeasible_)
+  if (xval > UBd_) return 1e9;                                // exp overflow, like Log's domain case
+
+  double fval = std::exp(xval);
+  double absViol = std::fabs(fhat - fval);
+  double relViol = absViol;
+  if (std::fabs(fval) + absViol > 1.0) {
+    relViol = absViol / (std::fabs(fval) + absViol);
+  }
+  return relViol;
 }
 
 
@@ -317,101 +195,60 @@ void ExpHandler::addConstraint(ConstraintPtr newcon,
 }
 
 
-void ExpHandler::addCut_(VariablePtr x, VariablePtr y, double xval, double yval, 
-                         RelaxationPtr rel, bool& ifcuts) {
-  ifcuts = false;
-  double exp_x = std::exp(xval);
-  double violation = -yval + exp_x;
-  double deriv, rhs;
-
-  // Calculate scaled tolerance
-  double cutTol = aTol_ ;
-
-  // Check if the violation is mathematically significant
-  if (violation > cutTol) {
-    // Tangent (Overestimator)
-    deriv = std::exp(xval);
-    rhs = deriv*(1-xval);
-
-    LinearFunctionPtr lf = (LinearFunctionPtr) new LinearFunction();
-    lf->addTerm(y, 1.0);
-    lf->addTerm(x, -deriv);
-    FunctionPtr f = (FunctionPtr) new Function(lf);
-    ConstraintPtr cut = rel->newConstraint(f, rhs, INFINITY);
-    ifcuts = true;
-
-#if SPEW
-    log_->msgStream(LogDebug1) << me_ << "Separation cut added for violation " << violation 
-                               << " (Threshold was " << cutTol << ")" << std::endl;
-    cut->write(log_->msgStream(LogDebug1));
-#endif
-  } 
-}
-bool ExpHandler::isFeasible(ConstSolutionPtr sol, RelaxationPtr rel, bool& isfeas,
-                             double& inf_meas)
+void ExpHandler::addCut_(ExpCons &cd, VariablePtr x, VariablePtr y,
+                         double xval, double yval, RelaxationPtr rel,
+                         bool &ifcuts)
 {
-  return isFeasible_(sol, rel, isfeas, inf_meas);
+  // Cut only if the LP can see it (gap above LP tolerance, scaled by |y|)
+  // and it is not the same point as last time. Otherwise the node re-solves
+  // an unchanged LP forever; report "no cut" so the node branches instead.
+  double ey  = std::exp(xval);
+  double gap = ey - yval;
+  ifcuts = (gap > aTol_ * std::max(1.0, std::fabs(ey))) &&
+           !(std::fabs(xval - cd.lastCutX) < 1e-9);
+  if (ifcuts) {
+    addTangent_(x, y, xval, rel);
+    cd.lastCutX = xval;
+  }
+}
+
+bool ExpHandler::isFeasible(ConstSolutionPtr sol, RelaxationPtr rel,
+                            bool &should_prune, double &inf_meas)
+{
+  return isFeasible_(sol, rel, should_prune, inf_meas);
 }
 
 
-bool ExpHandler::isFeasible_ (ConstSolutionPtr sol,
-                            RelaxationPtr,
-                            bool &,
-                            double &inf_meas)
+bool ExpHandler::isFeasible_(ConstSolutionPtr sol, RelaxationPtr, bool &,
+                             double &inf_meas)
 {
-  bool isfeas = true;
-  int num_inf=0;
-  inf_meas = 0.0;
-  int num1=0;
-
-   double viol=0;
-  // Get the raw primal array from the solution
   const double *primal = sol->getPrimal();
-
-  // Convert the solution pointer data into a DoubleVector (std::vector<double>)
-  // using the pointer range constructor.
   DoubleVector x(primal, primal + p_->getNumVars());
+  bool isfeas = true;
+  inf_meas = 0.0;
 
   for (ExpConsIter it = consd_.begin(); it != consd_.end(); ++it) {
-   num1++;
-    ExpCons *cd = *it;
-    
-    // Call getViol_ using the converted DoubleVector
-    viol = getViol_(*cd, x);
-
+    double viol = getViol_(**it, x);
     if (viol > eTol_) {
-      // Check if variable range is larger than tolerance before flagging infeasibility
-      if (cd->riv->getUb() - cd->riv->getLb() > vTol_) {
-        isfeas = false;
-        inf_meas += viol;
-        num_inf++;
+      isfeas = false;
+      inf_meas += viol;
 #if SPEW
-        log_->msgStream(LogDebug1) << me_ << "Exp constraint violated: ";
-        cd->con->write(log_->msgStream(LogDebug1));
-        log_->msgStream(LogDebug1) << " | Violation = " << viol << std::endl;
+      log_->msgStream(LogDebug1) << me_ << "Exp constraint violated: ";
+      (*it)->con->write(log_->msgStream(LogDebug1));
+      log_->msgStream(LogDebug1) << " | Violation = " << viol << std::endl;
 #endif
-      }
-
-    }  
+    }
   }
-#if SPEW
-  log_->msgStream(LogDebug1) << me_  
-    << " num infeas = " << num_inf << " inf measure = " << inf_meas 
-    << " number of feasible Exp constraint= " << num1-num_inf << std::endl;
-#endif
-
-
-
-
-
   return isfeas;
 }
+
+
 void ExpHandler::separate(ConstSolutionPtr sol, NodePtr node, RelaxationPtr rel,
                           CutManager* cutman, SolutionPoolPtr s_pool,
                           ModVector& p_mods, ModVector& r_mods, bool* sol_found,
                           SeparationStatus* status)
 {
-  (void)node; (void)cutman; (void)s_pool; (void)p_mods; (void)r_mods; (void) status;
+  (void)node; (void)cutman; (void)s_pool; (void)p_mods; (void)r_mods;
   
   double xval, yval;
   const double* x = sol->getPrimal();
@@ -429,22 +266,18 @@ void ExpHandler::separate(ConstSolutionPtr sol, NodePtr node, RelaxationPtr rel,
     xval = x[x_var->getIndex()];
     yval = x[y_var->getIndex()];
 
-    if (xval > 700) continue; 
+    if (xval > UBd_) continue; 
 
     bool added = false;
-    if( -yval + exp(xval) > 1e-3)
-    {
+    addCut_(*cd, x_var, y_var, xval, yval, rel, added);
 
 #if SPEW
-      log_->msgStream(LogDebug1) << me_ << "Separation Function called. Point ";
-      log_->msgStream(LogDebug1) << " | x = " << xval <<" |e^(x)"<<exp(xval)<< " | y = " << yval << " | Violation = " <<-yval + exp(xval) << std::endl;
-      log_->msgStream(LogDebug1) << "Adding tangent for "<<std::endl; 
-      cd->con->write(log_->msgStream(LogDebug1));
-         
-#endif
-        addCut_(x_var, y_var, xval, yval, rel, added);
-
+    if (added) {
+      log_->msgStream(LogDebug1) << me_ << "tangent added at x = " << xval
+                                 << " e^x = " << exp(xval) << " y = " << yval
+                                 << " gap = " << exp(xval) - yval << std::endl;
     }
+#endif
 
        if (added) {
       ifcuts = true;
@@ -453,7 +286,7 @@ void ExpHandler::separate(ConstSolutionPtr sol, NodePtr node, RelaxationPtr rel,
   }
 
   if (ifcuts) {
-    // *status = SepaResolve; // Update status if cuts were added
+    *status = SepaResolve;
   }
 }
 void ExpHandler::getBranchingCandidates(RelaxationPtr,
@@ -529,7 +362,7 @@ double len = ub - lb;
   value = ub - minFromBds * len;
 }
   if (!(value > v->getLb() + 1e-8 && value < v->getUb() - 1e-8)) {
-    std::cerr << "Warning!  Branching on variable with bounds/value: ["
+    std::cerr <<me_<< "Warning!  Branching on variable with bounds/value: ["
               << v->getLb() << " , " << value << "  " << v->getUb() << " ]"
               << std::endl;
   }
@@ -621,135 +454,20 @@ if (value < lb + minFromBds * len) {
   return branches;
 }
 
-BranchPtr ExpHandler::doBranch_(BranchDirection UpOrDown,
-                                ConstVariablePtr v,
-                                double bvalue)
+
+
+
+
+double ExpHandler::addDefaultExpBounds_(VariablePtr x, BoundType lu)
 {
-  BranchPtr branch;
-  LinModsPtr linmods;
-
-#if MDBUG
-  log_->msgStream(LogDebug1)
-    << me_ << "ExpHandler, Branching: "
-    << (UpOrDown == DownBranch ? "Down" : "Up")
-    << " at value: " << bvalue << " on: " << std::endl;
-  v->write(log_->msgStream(LogDebug1));
-#endif
-
-  for (UInt j = 0; j < tmpX_.size(); ++j) {
-    tmpX_[j] = 0.0;
-    grad_[j] = 0.0;
+  if (lu == Lower) {
+    if (x->getLb() > -INFINITY) return x->getLb();     // given: keep
+    ++bStats_.dlb;
+    return std::min(LBd_, x->getUb());
   }
-
-  branch  = (BranchPtr) new Branch();
-  linmods = (LinModsPtr) new LinMods();
-
-  if (UpOrDown == DownBranch) {
-    VarBoundModPtr mod = (VarBoundModPtr) new VarBoundMod(
-      VariablePtr(const_cast<Variable *>(v)), Upper, bvalue);
-    linmods->insert(mod);
-
-    // TODO: Update secants/linearizations if needed.
-  } else {
-    VarBoundModPtr mod = (VarBoundModPtr) new VarBoundMod(
-      VariablePtr(const_cast<Variable *>(v)), Lower, bvalue);
-    linmods->insert(mod);
-  }
-
- // assert(!"add Mod correctly here.");
-  branch->addPMod(linmods);
-  return branch;
-}
-
-
-// Duplicate row detection and correction
-void ExpHandler::dupRows_(bool *changed)
-{
-  const UInt n = p_->getNumVars();
-  const UInt m = consd_.size();  // only Exp constraints
-  UInt i, j;
-  int err = 0;
-  DoubleVector r1, r2, h1, h2;
-  ConstraintPtr c1, c2;
-  bool is_deleted;
-
-  r1.reserve(n);
-  r2.reserve(n);
-  h1.reserve(m);
-  h2.reserve(m);
-
-  // Random positive test points for Exp(x)
-  for (i = 0; i < n; ++i) {
-    r1.push_back(1.0 + ((double)rand() / RAND_MAX) * 10.0);
-    r2.push_back(1.0 + ((double)rand() / RAND_MAX) * 10.0);
-  }
-
-  // Evaluate all Exp constraints
-  for (i = 0; i < m; ++i) {
-    ExpConsPtr cdata = consd_[i];
-    c1 = cdata->con;
-    h1.push_back(c1->getActivity(&(r1[0]), &err));
-    h2.push_back(c1->getActivity(&(r2[0]), &err));
-  }
-
-  // Compare pairwise for duplicates
-  for (i = 0; i < m; ++i) {
-    if (h1[i] >= 1e29) {
-      continue;
-    }
-
-    for (j = i + 1; j < m; ++j) {
-      if (h1[j] >= 1e29) {
-        continue;
-      }
-
-      if (fabs(h1[i] - h1[j]) < 1e-10 && fabs(h2[i] - h2[j]) < 1e-10) {
-        c1 = consd_[i]->con;
-        c2 = consd_[j]->con;
-        is_deleted = treatDupRows_(c1, c2, 1.0, changed);
-        if (is_deleted) {
-          h1[j] = h2[j] = 1e30;
-        }
-      }
-    }
-  }
-}
-
-bool ExpHandler::treatDupRows_(ConstraintPtr c1,
-                               ConstraintPtr c2,
-                               double,
-                               bool *changed)
-{
-  ExpConsPtr d1 = nullptr;
-  ExpConsPtr d2 = nullptr;
-
-  for (auto &cd : consd_) {
-    if (cd->con == c1) {
-      d1 = cd;
-    }
-    if (cd->con == c2) {
-      d2 = cd;
-    }
-  }
-
-  if (!d1 || !d2) {
-    return false;
-  }
-
-  if (d1->iv != d2->iv || d1->ov != d2->ov || d1->sense != d2->sense) {
-    return false;
-  }
-
-  double lb = std::max(c1->getLb(), c2->getLb());
-  double ub = std::min(c1->getUb(), c2->getUb());
-
-  p_->changeBound(c1, lb, ub);
-  c2->setBFlag(true);
-  p_->markDelete(c2);
-  ++pStats_.conDel;
-
-  *changed = true;
-  return true;
+  if (x->getUb() < INFINITY) return x->getUb();
+  ++bStats_.dub;
+  return std::max(UBd_, x->getLb());
 }
 
 bool ExpHandler::propExpBnds_(ExpConsPtr cdata, bool *changed)
@@ -771,8 +489,8 @@ bool ExpHandler::propExpBnds_(ExpConsPtr cdata, bool *changed)
 
   //  Forward propagation: x -> y 
   
-  new_ylb = (xlb > -1e6) ? std::exp(xlb) : 0.0;
-  new_yub = (xub < 700.0) ? std::exp(xub) : INFINITY;
+  new_ylb = (xlb > LBd_) ? std::exp(xlb) : 0.0;
+  new_yub = (xub < UBd_) ? std::exp(xub) : INFINITY;
 
   if (updatePBnds_(y, new_ylb, new_yub, changed) < 0) {
     return true;
@@ -784,6 +502,12 @@ bool ExpHandler::propExpBnds_(ExpConsPtr cdata, bool *changed)
    new_xub = (yub < 1e300) ? std::log(yub) : INFINITY;
 
   if (updatePBnds_(x, new_xlb, new_xub, changed) < 0) {
+    return true;
+  }
+
+  // default bounds on x only where y's bounds gave no finite one
+  if (updatePBnds_(x, addDefaultExpBounds_(x, Lower),
+                   addDefaultExpBounds_(x, Upper), changed) < 0) {
     return true;
   }
 
@@ -799,7 +523,16 @@ int ExpHandler::updatePBnds_(VariablePtr p,
   double oldub = p->getUb();
   double lb = oldlb;
   double ub = oldub;
-  
+  bool tight = false;
+
+  if (newlb > p->getLb() + bTol_ || newub < p->getUb() - bTol_) {
+  log_->msgStream(LogDebug2) << me_ <<" Tightening bounds for: " << p->getName() 
+              << " (Index: " << p->getIndex() << ")" << std::endl;
+  }
+
+  if (p->getType() == Binary || p->getType() == ImplBin ||
+      p->getType() == Integer || p->getType() == ImplInt) {
+
 // it checks if that number is extremely close (within 0.0001) to a whole number or not
    if (std::abs(newlb - std::round(newlb)) < 1e-4) {
     newlb = std::round(newlb);
@@ -808,14 +541,6 @@ int ExpHandler::updatePBnds_(VariablePtr p,
     newub = std::round(newub);
   }
   
-  
-  if (newlb > p->getLb() + eTol_ || newub < p->getUb() - eTol_) {
-  log_->msgStream(LogDebug2) << me_ <<" Tightening bounds for: " << p->getName() 
-              << " (Index: " << p->getIndex() << ")" << std::endl;
-  }
-
-  if (p->getType() == Binary || p->getType() == ImplBin ||
-      p->getType() == Integer || p->getType() == ImplInt) {
     // Lower bound: ceil only if newlb is significantly greater,
     // else floor 
     if (newlb - floor(newlb)  < eTol_) {
@@ -835,15 +560,17 @@ int ExpHandler::updatePBnds_(VariablePtr p,
   }
 
   // Tighten lower bound if possible
-  if (newlb > lb ) {
+  if (newlb > lb + bTol_) {
     lb = newlb;
+    tight = true;
     *changed = true;
     ++pStats_.vBnd;
   }
 
   // Tighten upper bound if possible
-  if (newub < ub ) {
+  if (newub < ub - bTol_) {
     ub = newub;
+    tight = true;
     *changed = true;
     ++pStats_.vBnd;
   }
@@ -865,7 +592,7 @@ int ExpHandler::updatePBnds_(VariablePtr p,
   }
  
    // Apply changes
-  if (*changed) {
+  if (tight) {
     p->setLb_(lb);
     p->setUb_(ub);
   }
@@ -874,110 +601,6 @@ int ExpHandler::updatePBnds_(VariablePtr p,
 }
 
 
-int ExpHandler::updatePBnds_(VariablePtr v, double newlb, double newub,
-                             RelaxationPtr rel, bool mod_rel, bool *changed,
-                             ModVector &p_mods, ModVector &r_mods)
-{
-  VarBoundModPtr bmod;
-  VarBoundMod2Ptr b2mod;
-  double lb = v->getLb();
-  double ub = v->getUb();
-
-  //  ADDED: Snapping logic for floating point noise ---
-  if (std::abs(newlb - std::round(newlb)) < 1e-4) {
-    newlb = std::round(newlb);
-  }
-  if (std::abs(newub - std::round(newub)) < 1e-4) {
-    newub = std::round(newub);
-  }
-  
-
-  // Rounding logic for integer variables
-  if (v->getType() == Binary || v->getType() == ImplBin ||
-      v->getType() == Integer || v->getType() == ImplInt) {
-    if (newlb - floor(newlb) < eTol_) newlb = floor(newlb);
-    else newlb = ceil(newlb);
-
-    if (ceil(newub) - newub < eTol_) newub = ceil(newub);
-    else newub = floor(newub);
-  }
-
-  // if new bounds are completely outside existing bounds
-  if (newlb > ub + eTol_ || newub < lb - eTol_) {
-    return -1; // Infeasible
-  }
-
-  bool tighten_lb = false;
-  bool tighten_ub = false;
-
-  // Check Lower Bound tightening (REMOVED eTol_)
-  if (newlb > lb) {
-    lb = newlb;
-    tighten_lb = true;
-  }
-
-  // Check Upper Bound tightening (REMOVED eTol_)
-  if (newub < ub) {
-    ub = newub;
-    tighten_ub = true;
-  }
-
-  // Check infeasibility after tightening
-  if (lb > ub + eTol_) {
-    return -1;
-  }
-
-  // If no change, return success
-  if (!tighten_lb && !tighten_ub) {
-    return 0;
-  }
-
-  *changed = true;
-  ++pStats_.vBnd;
-
-  // Apply changes using Modifications
-  if (tighten_lb && tighten_ub) {
-    // Both bounds changed: Use VarBoundMod2
-    b2mod = (VarBoundMod2Ptr) new VarBoundMod2(v, lb, ub);
-    b2mod->applyToProblem(p_);
-    p_mods.push_back(b2mod);
-
-    if (mod_rel) {
-      VariablePtr rv = rel->getVariable(v->getIndex());
-      b2mod = (VarBoundMod2Ptr) new VarBoundMod2(rv, lb, ub);
-      b2mod->applyToProblem(rel);
-      r_mods.push_back(b2mod);
-    }
-  } 
-  else if (tighten_lb) {
-    // Lower bound changed: Use VarBoundMod
-    bmod = (VarBoundModPtr) new VarBoundMod(v, Lower, lb);
-    bmod->applyToProblem(p_);
-    p_mods.push_back(bmod);
-
-    if (mod_rel) {
-      VariablePtr rv = rel->getVariable(v->getIndex());
-      bmod = (VarBoundModPtr) new VarBoundMod(rv, Lower, lb);
-      bmod->applyToProblem(rel);
-      r_mods.push_back(bmod);
-    }
-  } 
-  else if (tighten_ub) {
-    // Upper bound changed: Use VarBoundMod
-    bmod = (VarBoundModPtr) new VarBoundMod(v, Upper, ub);
-    bmod->applyToProblem(p_);
-    p_mods.push_back(bmod);
-
-    if (mod_rel) {
-      VariablePtr rv = rel->getVariable(v->getIndex());
-      bmod = (VarBoundModPtr) new VarBoundMod(rv, Upper, ub);
-      bmod->applyToProblem(rel);
-      r_mods.push_back(bmod);
-    }
-  }
-
-  return 0;
-}
 
 
 
@@ -1016,10 +639,7 @@ SolveStatus ExpHandler::presolve(PreModQ *,
     }
   }
 
-  // Remove duplicates
-  dupRows_(changed);
-  p_->delMarkedCons();
-   if (status == Started) {
+    if (status == Started) {
     status = Finished;
   }
 
@@ -1043,22 +663,23 @@ std::string ExpHandler::getName() const
 }
 
 void ExpHandler::writeStats(std::ostream &out) const
-{
-  out << me_ << "Statistics for presolve by ExpHandler:" << std::endl
-      << me_ << "Number of iterations           = " << pStats_.iters
-      << std::endl
-      << me_ << "Number of exp constraints      = " << consd_.size()
-      << std::endl
-      << me_ << "Number of constraints deleted  = " << pStats_.conDel
-      << std::endl
-      << me_ << "Times variables tightened      = " << pStats_.vBnd<<std::endl;
+{   
+  std::streamsize p = out.precision(6);
 
+  out << me_ << "Statistics for presolve by ExpHandler:" << std::endl
+      << me_ << "Number of iterations            = " << pStats_.iters << std::endl
+      << me_ << "Number of exp constraints       = " << consd_.size() << std::endl
+      << me_ << "Times variables tightened       = " << pStats_.vBnd << std::endl
+      << me_ << "Time taken in presolve          = " << pStats_.time << std::endl;
+
+  out << me_ << "Statistics for relaxation by ExpHandler:" << std::endl
+      << me_ << "Time taken in relaxation        = " << relTime_ << std::endl
+      << me_ << "Constraints with default lb     = " << bStats_.dlb << std::endl
+      << me_ << "Constraints with default ub     = " << bStats_.dub << std::endl;
 
   out << me_ << "Statistics for separation by ExpHandler:" << std::endl
-      << me_ << "Number of calls to separate     = " << sStats_.iters
-      << std::endl
-      << me_ << "Number of tangent cuts added    = " << sStats_.tangentcuts
-      << std::endl;
-
+      << me_ << "Number of calls to separate     = " << sStats_.iters << std::endl
+      << me_ << "Number of tangent cuts added    = " << sStats_.tangentcuts << std::endl
+      << me_ << "Time taken in separation        = " << sStats_.time << std::endl;
+  out.precision(p);
 }
-

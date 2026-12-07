@@ -14,6 +14,7 @@
 #ifndef MINOTAURPCBPROCESSOR_H
 #define MINOTAURPCBPROCESSOR_H
 
+#include "Engine.h"
 #include "NodeProcessor.h"
 #include "Types.h"
 
@@ -22,6 +23,7 @@ namespace Minotaur
 
 class CutManager;
 //class Problem;
+class Engine;
 
 struct NodeStats {
   UInt bra;     /// Number of times relaxation became infeasible
@@ -73,6 +75,8 @@ public:
 
   void setCutManager(CutManager* cutman);
 
+  void setNLPEngine(EnginePtr e);
+
   // write statistics. Base class method.
   void writeStats(std::ostream& out) const;
 
@@ -113,6 +117,8 @@ private:
   /// The handler which reports the infeasibility of a node.
   HandlerPtr infHand_;
 
+  /// NLP engine loaded with the original problem, used to fix a node.
+  EnginePtr nlpe_;
   /// Log
   LoggerPtr logger_;
 
@@ -174,12 +180,19 @@ private:
   /**
        * Call each handler and generate cuts. Cuts could be local or global.
        * Local cuts must be added to the node (not implemented yet). Global
-       * cuts must be added to a global pool (not implemented yet). Separation
        * status is SepPrune if there is no further need to solve the
        * subproblem. It is SepResolve if the relaxation needs to be resolved.
        */
   void separate_(ConstSolutionPtr sol, NodePtr node, SolutionPoolPtr s_pool,
                  SeparationStatus* status);
+
+  /**
+ * Fix integers at the rounded LP values, solve the original NLP, and add the
+ * point to the pool if it is feasible and improves the incumbent.
+ * Returns 0 if a solution was added (sol_found = true), 1 if the NLP was
+ * solved but gave no improvement, -1 if the NLP failed or is unavailable.
+ */
+  int fixNodeErr_(ConstSolutionPtr sol, SolutionPoolPtr s_pool, bool& sol_found);
 
   // Implement NodeProcessor::tightenBounds_()
   virtual void tightenBounds_(NodePtr node, SolutionPoolPtr s_pool,

@@ -198,6 +198,7 @@ BranchAndBound* Glob::createBab_(EnginePtr e, HandlerVector& handlers)
       << me_ << "brancher used = " << br->getName() << std::endl;
   nproc = (PCBProcessorPtr) new PCBProcessor(env_, e, handlers, inst_);
   nproc->setBrancher(br);
+  nproc->setNLPEngine(getNLPEngine_());
   bab->setNodeProcessor(nproc);
 
   nr = (NodeIncRelaxerPtr) new NodeIncRelaxer(env_, handlers);

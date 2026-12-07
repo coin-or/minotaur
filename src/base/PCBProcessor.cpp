@@ -28,7 +28,8 @@
 #include "Relaxation.h"
 #include "SolutionPool.h"
 #include "WarmStart.h"
-
+#include "Variable.h"
+#include <algorithm>
 using namespace Minotaur;
 
 // #define SPEW 1
@@ -43,6 +44,7 @@ PCBProcessor::PCBProcessor(EnvPtr env, EnginePtr engine, HandlerVector handlers,
     env_(env),
     handlers_(handlers),
     infHand_(0),
+    nlpe_(0),
     orig_(orig),   // Initialize orig_
     numSolutions_(0), 
     ws_(0)
@@ -73,6 +75,9 @@ PCBProcessor::~PCBProcessor()
   }
   if(branches_) {
     delete branches_;
+  }
+  if(nlpe_) {
+  delete nlpe_;
   }
   handlers_.clear();
 }
@@ -226,7 +231,6 @@ void PCBProcessor::process(NodePtr node, RelaxationPtr rel,
   }
 
   // loop for cutting and resolving.
-
   while(true) {
     ++iter;
     should_resolve = false;
@@ -319,7 +323,6 @@ void PCBProcessor::process(NodePtr node, RelaxationPtr rel,
       branches_ = brancher_->findBranches(relaxation_, node, sol, s_pool,
                                           br_status, mods);
       if(br_status == PrunedByBrancher) {
-
         should_prune = true;
         node->setStatus(NodeInfeasible);
         stats_.inf++;
@@ -352,43 +355,29 @@ void PCBProcessor::process(NodePtr node, RelaxationPtr rel,
         }
         should_resolve = true;
       } else if(br_status == NoCandToBranch) {
-        logger_->msgStream(LogDebug2) << me_
-            << "No candidates to branch for the node"
-            << " Calling an NLP solver to resolve it" << std::endl;
-        // Accept the solution if no candidate to branch on and there is  small infeasibility in original constraint  
-        if (!infHand_) {
-          logger_->msgStream(LogInfo) << me_ 
-              << "handlers report 0 violations. "
-              << "Overruling strict tolerance: accepting LP point as valid MINLP solution." 
-              << std::endl;
-          
-          // Force the solver to accept this solution and update the Upper Bound
-          s_pool->addSolution(sol);
+        logger_->msgStream(LogDebug2) << me_ << "No candidates to branch. "
+            << "Calling the original NLP to resolve the node" << std::endl;
+        sol_found = false;
+        error = fixNodeErr_(sol, s_pool, sol_found);
+        ++stats_.tol_err;
+
+        if(error == 0 && sol_found) {
           ++numSolutions_;
           node->setStatus(NodeOptimal);
           ++stats_.opt;
           should_prune = true;
-          break; 
-        }
-        error = infHand_->fixNodeErr(relaxation_, sol, s_pool, sol_found);
-        ++stats_.tol_err;
-        assert(error >= 0);
-        if(error == 0) {
-          if(sol_found) {
-            ++numSolutions_;
-            node->setStatus(NodeOptimal);
-            ++stats_.opt;
-            should_prune = true;
-          } else {
-            should_prune = true;
-            node->setStatus(NodeHitUb);
-            stats_.ub++;
-          }
         } else if(error == 1) {
+          // NLP solved, feasible, but no better than the incumbent
+          logger_->msgStream(LogDebug) << me_ << "NLP value not better than "
+              << "incumbent. Pruning node " << node->getId() << std::endl;
+          node->setStatus(NodeHitUb);
+          ++stats_.ub;
           should_prune = true;
-          node->setStatus(NodeInfeasible);
-          stats_.inf++;
-        } else if(error == 2) {
+        } else {
+          // NLP failed or unavailable: keep the old behaviour
+          logger_->msgStream(LogInfo) << me_ << "NLP could not resolve node "
+              << node->getId() << ". Accepting LP point as MINLP solution."
+              << std::endl;
           s_pool->addSolution(sol);
           ++numSolutions_;
           node->setStatus(NodeOptimal);
@@ -399,10 +388,12 @@ void PCBProcessor::process(NodePtr node, RelaxationPtr rel,
         cutMan_->nodeIsBranched(node, sol, branches_->size());
       }
     }
+
     if(should_resolve == false) {
       break;
     }
   }
+
   if(cutMan_) {
     cutMan_->updatePool(relaxation_, sol);
     cutMan_->updateRel(sol, relaxation_);
@@ -420,6 +411,90 @@ void PCBProcessor::removeCuts_(ConstSolutionPtr sol)
   for(h = handlers_.begin(); h != handlers_.end(); ++h) {
     (*h)->removeCuts(relaxation_, sol);
   }
+}
+
+int PCBProcessor::fixNodeErr_(ConstSolutionPtr sol, SolutionPoolPtr s_pool,
+                              bool& sol_found)
+{
+  sol_found = false;
+  if(!nlpe_ || !orig_) {
+    logger_->msgStream(LogInfo) << me_ << "fixNodeErr_: no NLP engine or orig_"
+                            << std::endl;
+    return -1;
+  }
+
+  const double* lpx = sol->getPrimal();
+  const UInt n = orig_->getNumVars();
+  DoubleVector varlb, varub;
+  VariablePtr v, rv;
+  double xv;
+
+  // 1. fix integers at rounded LP values, continuous within node bounds
+  for(VariableConstIterator vit = orig_->varsBegin(); vit != orig_->varsEnd();
+      ++vit) {
+    v = *vit;
+    varlb.push_back(v->getLb());
+    varub.push_back(v->getUb());
+    if(v->getType() == Binary || v->getType() == Integer) {
+      xv = floor(lpx[v->getIndex()] + 0.5);
+      orig_->changeBound(v, xv, xv);
+    } else {
+      rv = relaxation_->getVariable(v->getIndex());
+      orig_->changeBound(v, rv->getLb(), rv->getUb());
+    }
+  }
+
+  // 2. solve the original NLP from the LP point
+  orig_->setInitialPoint(lpx);
+  EngineStatus status = nlpe_->solve();
+
+  // 3. copy the result out, then restore bounds
+  bool solved = false;
+  double nlpval = INFINITY;
+  DoubleVector nlpx;
+  if(status == ProvenOptimal || status == ProvenLocalOptimal ||
+     status == EngineIterationLimit) {
+    nlpval = nlpe_->getSolutionValue();
+    const double* nx = nlpe_->getSolution()->getPrimal();
+    nlpx.assign(nx, nx + n);
+    solved = true;
+  } else {
+    logger_->msgStream(LogInfo) << me_ << "fixNodeErr_: NLP status = "
+                            << nlpe_->getStatusString() << std::endl;  
+  }
+  VariableConstIterator vit2 = orig_->varsBegin();
+  for(UInt i = 0; i < n; ++i, ++vit2) {
+    orig_->changeBound(*vit2, varlb[i], varub[i]);
+  }
+  if(!solved) {
+    return -1;
+  }
+
+  // 4. check against the original problem
+  double inf_meas = 0.0;
+  if(!orig_->isFeasible(&nlpx[0], nlpval, inf_meas)) {
+logger_->msgStream(LogInfo) << me_ << "fixNodeErr_: NLP point infeasible in "
+    << "orig, inf = " << inf_meas << " nlpval = " << nlpval
+    << " LP obj = " << sol->getObjValue() << std::endl;
+
+    return -1;
+  }
+
+  // 5. improvement test (pool problem is the transformed one)
+  double best = s_pool->getBestSolutionValue();
+  bool improves = (best == INFINITY) ||
+      (nlpval < best - oATol_ && nlpval < best - fabs(best) * oRTol_);
+  if(!improves) {
+    return 1;
+  }
+
+  // 6. pool needs a full-length array: LP values for aux variables,
+  //    NLP values for the original variables (they come first)
+  DoubleVector full(lpx, lpx + relaxation_->getNumVars());
+  std::copy(nlpx.begin(), nlpx.end(), full.begin());
+  s_pool->addSolution(&full[0], nlpval);
+  sol_found = true;
+  return 0;
 }
 
 void PCBProcessor::separate_(ConstSolutionPtr sol, NodePtr node,
@@ -462,6 +537,14 @@ void PCBProcessor::separate_(ConstSolutionPtr sol, NodePtr node,
 void PCBProcessor::setCutManager(CutManager* cutman)
 {
   cutMan_ = cutman;
+}
+
+void PCBProcessor::setNLPEngine(EnginePtr e)
+{
+  nlpe_ = e;
+  if(nlpe_ && orig_) {
+    nlpe_->load(orig_);
+  }
 }
 
 bool PCBProcessor::shouldPrune_(NodePtr node, double solval,

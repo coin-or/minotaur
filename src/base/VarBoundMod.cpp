@@ -14,7 +14,6 @@
 #include <iostream>
 
 #include "MinotaurConfig.h"
-#include "Engine.h"
 #include "Problem.h"
 #include "Relaxation.h"
 #include "VarBoundMod.h"

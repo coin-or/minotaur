@@ -15,17 +15,20 @@
 #ifndef MINOTAURLOGHANDLER_H
 #define MINOTAURLOGHANDLER_H
 
+#include <cmath>
 #include "Handler.h"
 #include "Types.h"
+
 namespace Minotaur {
 
-  class Engine;
   class Function;
   class LinearFunction;
-  class Objective;
-  class Problem;
+  class Timer;
+  // class Engine;                      // not used
+  // class Objective;                   // not used
+  // class Problem;                     // not used
   typedef LinearFunction *LinearFunctionPtr;
-  typedef Objective *ObjectivePtr;
+  // typedef Objective *ObjectivePtr;   // not used
 
 
   class LogHandler : public Handler {
@@ -33,15 +36,15 @@ namespace Minotaur {
   public:
     // Constructor
     LogHandler(EnvPtr env, ProblemPtr problem);
-    LogHandler(EnvPtr env, ProblemPtr problem, ProblemPtr orig_);
+    // LogHandler(EnvPtr env, ProblemPtr problem, ProblemPtr orig_);  // never defined
     // Destructor
     ~LogHandler();
 
     /**
-     * \Register a log constraint with the handler.
-     * \ ivar: input variable x
-     * \ ovar: output variable y
-     * \ sense: 'L', 'G', or 'E'
+     * Register a log constraint with the handler.
+     * ivar: input variable x
+     * ovar: output variable y
+     * sense: only 'E' (y = log(x)) is supported
      */
     void addConstraint(ConstraintPtr newcon, ConstVariablePtr ivar,
                        ConstVariablePtr ovar, char sense = 'E');
@@ -49,7 +52,6 @@ namespace Minotaur {
     // base class method—not used here
     void addConstraint(ConstraintPtr) override { assert(0); }
 
-   
     // Full relaxation (unused)
     void relaxInitFull(RelaxationPtr, SolutionPool *, bool *) override {}
 
@@ -97,13 +99,11 @@ namespace Minotaur {
 
     // Stats
     void writeStats(std::ostream &out) const override;
-  
-
 
 
   private:
 
-    // Per-constraint data for log constraints 
+    // Per-constraint data for log constraints
     struct LogCons
     {
       ConstraintPtr con;         ///< Original constraint
@@ -111,10 +111,11 @@ namespace Minotaur {
       ConstVariablePtr ov;       ///< Output variable y
       VariablePtr riv;           ///< Relaxation var for x
       VariablePtr rov;           ///< Relaxation var for y
-      char sense;                ///< 'L','G','E'
+      char sense;                ///< only 'E' is used
       ConstraintPtr secCon;      ///< Secant constraint
-      ConstraintVector linCons;  ///< Linearization constraints
-
+      // ConstraintVector linCons;  // not needed: tangents are never modified
+      double lastLb;             ///< bounds of x the secant was last built with
+      double lastUb;
       LogCons(ConstraintPtr newcon, ConstVariablePtr ivar,
               ConstVariablePtr ovar, char s)
         : con(newcon),
@@ -124,7 +125,9 @@ namespace Minotaur {
           rov(0),
           sense(s),
           secCon(0),
-          linCons()
+          // linCons(),
+          lastLb(NAN),
+          lastUb(NAN)
       {
       }
     };
@@ -140,129 +143,114 @@ namespace Minotaur {
     static const std::string me_;
 
     //Stats to store separation data
- struct SepaStats {
-    int iters;       ///> Number of times separate called.
-    int tangentcuts; ///> Number of total cuts added.
-    int optcuts;     ///> Number of optional cuts added.
-    int optrem;      ///> Number of optional cuts removed.
-    double time;     ///> Total time used in separation
-  };
+    struct SepaStats {
+      int iters;       ///> Number of times separate called.
+      int tangentcuts; ///> Number of total cuts added.
+      double time;     ///> Total time used in separation
+    };
 
     // Presolve statistics container
-      struct LogPresolveStats
+    struct LogPresolveStats
     {
       UInt iters;
       double time;
-      UInt conDel;
       UInt vBnd;
-      UInt nMods;
 
       LogPresolveStats()
         : iters(0),
           time(0.0),
-          conDel(0),
-          vBnd(0),
-          nMods(0)
+          vBnd(0)
       {
       }
     };
 
     struct BoundTighteningStats
     {
-      int niters;
-      int nLP;
-      int dlb;
-      int dub;
-      double timeLP;
+      int dlb;   ///> constraints where LBd_ replaced the lb of x
+      int dub;   ///> constraints where UBd_ replaced the ub of x
+      // int niters;     // not used
+      // int nLP;        // not used
+      // double timeLP;  // not used
     };
 
     BoundTighteningStats bStats_;
     LogPresolveStats pStats_;
     SepaStats sStats_;
-    // Default bounds for presolve
+
+    // Domain guards: x is assumed to lie in [LBd_, UBd_]
     double LBd_;
     double UBd_;
 
-    double bTol_;  ///< minimum tightening threshold
+    double bTol_;              // Tolerance for bound update (secant and presolve bound update)
+    // EnvPtr env_;               // not used
+    // ProblemPtr orig_;          // not used
+    // ConstraintVector optCuts_; // not used
 
-    // Environment
-    EnvPtr env_;
-
-    //Problem pointer to the original problem
-    ProblemPtr orig_;
-
- // Optional cuts
-    ConstraintVector optCuts_;
-
-
-    // Absolute feasibility tolerance
+    // Absolute feasibility tolerance (separation)
     double aTol_;
 
-    // Relative feasibility tolerance
-    double rTol_;
+     //double rTol_;              // not used
 
-    // Tolerances for log constraints
-    double eTol_;
+    // Tolerances for log constraints (feasibility, branching)
+    double fTol_;
 
     // Tolerance for when lower and upper bounds are considered equal
     double vTol_;
+
     // Problem pointer to the transformed problem
     ProblemPtr p_;
 
-        // Logger
+    // Logger
     LoggerPtr log_;
+    const Timer *timer_;   ///< shared timer from Environment
+    double relTime_;       ///< time in relaxInitInc + relaxNodeInc
 
-    // Temporary vectors for evaluations
-    DoubleVector tmpX_;
-    DoubleVector grad_;
-
-    
-    //separating 
-    void addCut_(VariablePtr x, VariablePtr y, double xval, double yval, 
-                         RelaxationPtr rel, bool& ifcuts); 
+    // Temporary vectors for evaluations -- not used
+    // DoubleVector tmpX_;
+    // DoubleVector grad_;
 
 
-    //add default bounds for x in y=log(x) if no finite bound was added by presolve
-    double addDefaultLogBounds_(VariablePtr x, BoundType lu);
+    // separating: tangent at the LP point if it is above log(x)
+    void addCut_(VariablePtr x, VariablePtr y, double xval, double yval,
+                 RelaxationPtr rel, bool &ifcuts);
 
+     // Add default bounds LBd_/UBd_ for x in y=log(x) where the lb/ub is not
+    // given. Called from varBndsFromCons_(). Returns true if infeasible.
+    bool addDefaultLogBounds_(LogConsPtr lcd, bool *changed);
+ 
     /**
-     * \Add or update linearization cuts for y = log(x) given a point
+     * Add a linearization (tangent) for y = log(x) at x0
      */
     ConstraintPtr addTangent_(VariablePtr, VariablePtr, double, RelaxationPtr);
 
-
-    //Points at which linearisation is done 
+    // Points at which linearisation is done
     void addLin_(LogCons &cd, RelaxationPtr rel);
 
     /**
-    * \Add or update the secant inequality for y = log(x).
-    * \Used in both initRelaxFor() and updateRelaxFor().
-    */
-    void addSecant_(LogCons &cd, RelaxationPtr rel);
- 
-  
-    /**
-     * Generates secant inequality for y= log(x)
-     * y>=mx+b where m = (log(u)-log(l))/(u-l) and b = log(l) - ml
-     * where l and u are lower and upper bound
+     * Add or update the secant inequality for y = log(x).
+     * Called from relaxLog_(): created at the root, rewritten at later nodes.
+     * Row: y >= m*x + b with m = (log(u)-log(l))/(u-l), b = log(l) - m*l,
+     * where l and u are lower and upper bound of x.
      */
-    LinearFunctionPtr getLogSec_(VariablePtr x, VariablePtr y, double lb,
-                                 double ub, double &rhs);
+    void addSecant_(LogCons &cd, RelaxationPtr rel);
 
-    //returns the violation for functon y=log(x) and takes  input solution vector 
+    // generating secant is done in addSecant_()
+    // LinearFunctionPtr getLogSec_(VariablePtr x, VariablePtr y, double lb,
+    //                              double ub, double &rhs);
+
+    // returns the violation for function y=log(x) and takes input solution vector
     double getViol_(const LogCons &cd, const DoubleVector &x) const;
 
+    // Branching point: LP value pushed 10% inside the (clamped) bounds
+    double getBrPoint_(VariablePtr v, double xval) const;
 
- // Check feasibility.
+    // Check feasibility.
     bool isFeasible_(ConstSolutionPtr sol, RelaxationPtr relaxation,
-                    bool &should_prune, double &inf_meas);
-
-
-
+                     bool &should_prune, double &inf_meas);
 
     /**
-     * \Initialize relaxation components for a single log constraint.
-     * \Called when relaxation is constructed at a node.
+     * Build (init = true) or update (init = false) the relaxation of a
+     * single log constraint. Called from relaxInitInc() and relaxNodeInc().
      */
     void relaxLog_(LogCons &cd, RelaxationPtr rel, bool init);
 
@@ -271,28 +259,17 @@ namespace Minotaur {
     // on y.
     bool propLogBnds_(LogConsPtr lcd, bool *changed);
 
-     
-
-    /**
-     * \Update the relaxation for a log constraint when bounds have changed.
-     * \Performs:
-     *  \ Recompute/update the secant inequality
-     *  \Update linearizations at current variable bounds
-     *  \ Append Modifications (mods) so that the B&B node receives them
-     * \Called inside relaxNodeInc().
-     */
-    void updateRelax_(LogCons &cd, RelaxationPtr rel, DoubleVector &tmpX,
-                      DoubleVector &grad, ModVector &mods);
+    // updateRelax_ is replaced by relaxLog_()
+    // void updateRelax_(LogCons &cd, RelaxationPtr rel, DoubleVector &tmpX,
+    //                   DoubleVector &grad, ModVector &mods);
 
     /// Update problem bounds
     int updatePBnds_(VariablePtr p, double newlb, double newub,
                      bool *changed);
 
-    
+    // Propagate over all constraints. Returns true if infeasible.
     bool varBndsFromCons_(bool *changed);
-
-
-     };
+  };
 
 }  // namespace Minotaur
 

@@ -14,6 +14,7 @@
 #include <cmath>
 #include <iostream>
 #include <algorithm>
+#include <map>
 #include "MinotaurConfig.h"
 #include "Branch.h"
 #include "BrVarCand.h"
@@ -27,46 +28,26 @@
 #include "Relaxation.h"
 #include "SolutionPool.h"
 #include "Variable.h"
-
 using namespace Minotaur;
 
 const std::string RecipHandler::me_ = "RecipHandler: ";
 
-namespace {
-const double kPole = 1e-6;   // |x| below this is "at the pole" (assumes |y| <= 1/kPole)
-const double kBig  = 1e15;   // |bound| above this counts as infinite
-const double kTmin = 1e-3;   // tangent points are kept in [kTmin, kTmax] (numerics)
-const double kTmax = 1e6;
-
-// Range [lo, hi] of 1/t over t in [l, u]. Returns false if t = 0 is the
-// only admissible value (empty image).
-bool recipRange(double l, double u, double &lo, double &hi)
-{
-  lo = -INFINITY;
-  hi = INFINITY;
-  if (l >= 0.0 && u <= 0.0) {
-    return false;
-  }
-  if (l >= 0.0) {            // t > 0
-    lo = (u < kBig) ? 1.0 / u : 0.0;
-    hi = (l > kPole) ? 1.0 / l : INFINITY;
-  } else if (u <= 0.0) {     // t < 0
-    lo = (u < -kPole) ? 1.0 / u : -INFINITY;
-    hi = (l > -kBig) ? 1.0 / l : 0.0;
-  }
-  return true;
-}
-}  // namespace
-
 RecipHandler::RecipHandler(EnvPtr env, ProblemPtr problem)
   : pStats_(),
     sStats_(),
+    LBd_(1e-6),
+    UBd_(1e15),
+    tMin_(1e-3),
+    tMax_(1e6),
     eTol_(1e-5),
     vTol_(1e-6),
     p_(problem),
-    log_(env->getLogger())
+    log_(env->getLogger()),
+    timer_(env->getTimer()),
+    relTime_(0.0)
 {
 }
+
 
 RecipHandler::~RecipHandler()
 {
@@ -76,12 +57,29 @@ RecipHandler::~RecipHandler()
 }
 
 void RecipHandler::addConstraint(ConstraintPtr newcon, ConstVariablePtr ivar,
-                                 ConstVariablePtr ovar, char sense)
+                                 ConstVariablePtr ovar, char)
 {
   Handler::addConstraint(newcon);
-  consd_.push_back(new RecipCons(newcon, (VariablePtr) ivar,
-                                 (VariablePtr) ovar, sense));
+  consd_.push_back(new RecipCons(newcon, ivar, ovar));
 }
+
+bool RecipHandler::recipRange_(double l, double u, double &lo, double &hi) const
+{
+  lo = -INFINITY;
+  hi = INFINITY;
+  if (l >= 0.0 && u <= 0.0) {
+    return false;
+  }
+  if (l >= 0.0) {            // t > 0
+    lo = (u < UBd_) ? 1.0 / u : 0.0;
+    hi = (l > LBd_) ? 1.0 / l : INFINITY;
+  } else if (u <= 0.0) {     // t < 0
+    lo = (u < -LBd_) ? 1.0 / u : -INFINITY;
+    hi = (l > -UBd_) ? 1.0 / l : 0.0;
+  }
+  return true;
+}
+
 
 // Tangent at x0: y + x/x0^2 >= 2/x0 if x0 > 0 (convex side),
 //                y + x/x0^2 <= 2/x0 if x0 < 0 (concave side).
@@ -109,13 +107,13 @@ void RecipHandler::addLin_(RecipCons &cd, RelaxationPtr rel)
   int s = (a >= 0.0) ? 1 : (b <= 0.0) ? -1 : 0;
   double p[3] = {1.0, 1.0, 1.0};   // tangent points, as |x|
 
-  // x > 0: y >= tangent (sense E/L); x < 0: y <= tangent (sense E/G).
-  // Otherwise no tangent is valid and the rows stay free.
-  bool use = (s > 0 && cd.sense != 'G') || (s < 0 && cd.sense != 'L');
+  // x > 0: y >= tangent; x < 0: y <= tangent. If x straddles 0 no
+  // tangent is valid and the rows stay free.
+  bool use = (s != 0);
 
   if (use) {
-    double lo = std::min(std::max(s > 0 ? a : -b, kTmin), kTmax);
-    double hi = std::min(std::max(s > 0 ? b : -a, lo), kTmax);
+    double lo = std::min(std::max(s > 0 ? a : -b, tMin_), tMax_);
+    double hi = std::min(std::max(s > 0 ? b : -a, lo), tMax_);
     double pad = 0.05 * (hi - lo);
     p[0] = lo;
     p[1] = hi;
@@ -130,14 +128,15 @@ void RecipHandler::addLin_(RecipCons &cd, RelaxationPtr rel)
 
 void RecipHandler::addSecant_(RecipCons &cd, RelaxationPtr rel)
 {
-  double a = cd.riv->getLb(), b = cd.riv->getUb();
+  double rlb = cd.riv->getLb(), rub = cd.riv->getUb();
+  double a = rlb, b = rub;
   double m = 0.0, lb = -INFINITY, ub = INFINITY;
-  bool pos = (a >= kPole), neg = (b <= -kPole);
+  bool pos = (a >= LBd_), neg = (b <= -LBd_);
 
-  // x > 0: y <= chord (sense E/G); x < 0: y >= chord (sense E/L)
-  if ((pos && cd.sense != 'L') || (neg && cd.sense != 'G')) {
+  // y = 1/x is convex for x > 0 (chord overestimates), concave for x < 0 (chord underestimates)
+  if (pos || neg) {
     double c;
-    if (std::fabs(pos ? b : a) < kBig) {   // y = (a + b - x)/(ab)
+    if (std::fabs(pos ? b : a) < UBd_) {   // y = (a + b - x)/(ab)
       m = -1.0 / (a * b);
       c = (a + b) / (a * b);
     } else {                               // unbounded end: flat row
@@ -163,20 +162,22 @@ bool RecipHandler::relaxRecip_(RecipCons &cd, RelaxationPtr rel, bool init)
   if (init) {
     cd.riv = rel->getVariable(cd.iv->getIndex());
     cd.rov = rel->getVariable(cd.ov->getIndex());
+    cd.lastLb = cd.lastUb = NAN;
   }
+  double a = cd.riv->getLb(), b = cd.riv->getUb();
 
-  // x confined to the pole neighbourhood forces |y| >= 1/kPole
-  if (cd.riv->getLb() >= -kPole && cd.riv->getUb() <= kPole) {
-#if SPEW
-    log_->msgStream(LogDebug1) << me_ << "x = " << cd.riv->getName()
-                               << " confined to the pole; node infeasible"
-                               << std::endl;
-#endif
+  // x confined to the pole neighbourhood: no feasible point
+  if (a >= -LBd_ && b <= LBd_) {
     return true;
   }
+  // rows already written for these bounds (also the only place this is
+  // checked, so addSecant_ always sees fresh bounds)
+  if (a == cd.lastLb && b == cd.lastUb) {
+    return false;
+  }
+  cd.lastLb = a;
+  cd.lastUb = b;
 
-  // Row validity depends on the sign of x, so both are rewritten at every
-  // node (rows are created at the root).
   addSecant_(cd, rel);
   addLin_(cd, rel);
   return false;
@@ -184,25 +185,29 @@ bool RecipHandler::relaxRecip_(RecipCons &cd, RelaxationPtr rel, bool init)
 
 void RecipHandler::relaxInitInc(RelaxationPtr rel, SolutionPool *,
                                 bool *is_inf)
-{
+{ 
+  double stime = timer_->query();
   *is_inf = false;
   for (RecipConsIter it = consd_.begin(); it != consd_.end(); ++it) {
     if (relaxRecip_(**it, rel, true)) {
       *is_inf = true;
-      return;
+      break;
     }
   }
+  relTime_ += timer_->query() - stime;
 }
 
-void RecipHandler::relaxNodeInc(NodePtr, RelaxationPtr rel, bool *is_infeasible)
-{
-  *is_infeasible = false;
+void RecipHandler::relaxNodeInc(NodePtr, RelaxationPtr rel, bool *is_inf)
+{ 
+  double stime = timer_->query();
+  *is_inf = false;
   for (RecipConsIter it = consd_.begin(); it != consd_.end(); ++it) {
     if (relaxRecip_(**it, rel, false)) {
-      *is_infeasible = true;
-      return;
+      *is_inf = true;
+      break;
     }
   }
+  relTime_ += timer_->query() - stime;
 }
 
 double RecipHandler::getViol_(const RecipCons &cd, const DoubleVector &x) const
@@ -213,11 +218,11 @@ double RecipHandler::getViol_(const RecipCons &cd, const DoubleVector &x) const
   double xub = cd.riv->getUb();
 
   // x fixed away from the pole: relaxation is exact, nothing to branch on
-  if (xub - xlb < vTol_ && std::fabs(xlb) >= kPole) {
+  if (xub - xlb < vTol_ && std::fabs(xlb) >= LBd_) {
     return 0.0;
   }
   // at the pole: maximal violation; getBrPoint_ guarantees this shrinks
-  if (std::fabs(xval) < kPole) {
+  if (std::fabs(xval) < LBd_) {
     return 1e6;
   }
 
@@ -238,18 +243,23 @@ bool RecipHandler::isFeasible(ConstSolutionPtr sol, RelaxationPtr rel,
 }
 
 bool RecipHandler::isFeasible_(ConstSolutionPtr sol, RelaxationPtr, bool &,
-                               double &inf_meas)
+                             double &inf_meas)
 {
-  bool isfeas = true;
   const double *primal = sol->getPrimal();
   DoubleVector x(primal, primal + p_->getNumVars());
-
+  bool isfeas = true;
   inf_meas = 0.0;
+
   for (RecipConsIter it = consd_.begin(); it != consd_.end(); ++it) {
     double viol = getViol_(**it, x);
     if (viol > eTol_) {
       isfeas = false;
       inf_meas += viol;
+#if SPEW
+      log_->msgStream(LogDebug1) << me_ << "Recip constraint violated: ";
+      (*it)->con->write(log_->msgStream(LogDebug1));
+      log_->msgStream(LogDebug1) << " | Violation = " << viol << std::endl;
+#endif
     }
   }
   return isfeas;
@@ -285,14 +295,12 @@ void RecipHandler::separate(ConstSolutionPtr sol, NodePtr, RelaxationPtr rel,
     bool added = false;
 
     // near the pole the tangent is badly scaled: leave it to branching
-    if (std::fabs(xval) < kTmin) {
+    if (std::fabs(xval) < tMin_) {
       continue;
     }
     // The tangent at xval is valid only if the whole node domain lies on
-    // xval's side of the pole, and only for the sense that needs it
-    // (x > 0: y >= f, E/L; x < 0: y <= f, E/G).
-    if (xval > 0.0 ? (x_var->getLb() < 0.0 || cd->sense == 'G')
-                   : (x_var->getUb() > 0.0 || cd->sense == 'L')) {
+    // xval's side of the pole.
+    if (xval > 0.0 ? x_var->getLb() < 0.0 : x_var->getUb() > 0.0) {
       continue;
     }
     addCut_(x_var, y_var, xval, yval, rel, added);
@@ -331,24 +339,24 @@ void RecipHandler::getBranchingCandidates(RelaxationPtr, const DoubleVector &x,
   }
 }
 
-// x straddles 0: branch at 0. x touches 0: branch at +-kPole, so that the
+// x straddles 0: branch at 0. x touches 0: branch at +-lbd, so that the
 // child inside the pole neighbourhood is pruned in relaxRecip_ and the other
 // one is pole-free. Otherwise: LP value pushed 10% inside the bounds.
 double RecipHandler::getBrPoint_(VariablePtr v, double xval) const
 {
   double lb = v->getLb(), ub = v->getUb();
 
-  if (lb < -kPole && ub > kPole) {
+  if (lb < -LBd_ && ub > LBd_) {
     return 0.0;
   }
-  if (lb >= -kPole && lb < kPole) {
-    return kPole;
+  if (lb >= -LBd_ && lb < LBd_) {
+    return LBd_;
   }
-  if (ub > -kPole && ub <= kPole) {
-    return -kPole;
+  if (ub > -LBd_ && ub <= LBd_) {
+    return -LBd_;
   }
-  lb = std::max(lb, -kTmax);   // cap unbounded domains
-  ub = std::min(ub, kTmax);
+  lb = std::max(lb, -tMax_);   // cap unbounded domains
+  ub = std::min(ub, tMax_);
   double margin = 0.1 * (ub - lb);
   return std::min(std::max(xval, lb + margin), ub - margin);
 }
@@ -417,19 +425,15 @@ bool RecipHandler::propRecipBnds_(RecipConsPtr cd, bool *changed)
 {
   double lo, hi;
 
-  // bounds can be propagated only through the equality
-  if (cd->sense != 'E') {
-    return false;
-  }
   // x -> y
-  if (!recipRange(cd->iv->getLb(), cd->iv->getUb(), lo, hi)) {
+  if (!recipRange_(cd->iv->getLb(), cd->iv->getUb(), lo, hi)) {
     return true;
   }
   if (updatePBnds_((VariablePtr) cd->ov, lo, hi, changed) < 0) {
     return true;
   }
   // y -> x (y bounds re-read: they may just have been tightened)
-  if (!recipRange(cd->ov->getLb(), cd->ov->getUb(), lo, hi)) {
+  if (!recipRange_(cd->ov->getLb(), cd->ov->getUb(), lo, hi)) {
     return true;
   }
   if (updatePBnds_((VariablePtr) cd->iv, lo, hi, changed) < 0) {
@@ -500,13 +504,13 @@ std::string RecipHandler::getName() const
 
 void RecipHandler::writeStats(std::ostream &out) const
 {
-  out << me_ << "Statistics for presolve by RecipHandler:" << std::endl
-      << me_ << "Number of iterations           = " << pStats_.iters << std::endl
-      << me_ << "Number of recip constraints    = " << consd_.size() << std::endl
-      << me_ << "Times variables tightened      = " << pStats_.vBnd << std::endl;
-
-  out << me_ << "Statistics for separation by RecipHandler:" << std::endl
-      << me_ << "Number of calls to separate    = " << sStats_.iters << std::endl
-      << me_ << "Number of tangent cuts added   = " << sStats_.tangentcuts
+  std::streamsize p = out.precision(6);
+  out << me_ << "Presolve: iterations           = " << pStats_.iters << std::endl
+      << me_ << "Presolve: bounds tightened     = " << pStats_.vBnd << std::endl
+      << me_ << "Number of 1/x constraints      = " << consd_.size() << std::endl
+      << me_ << "Time in relaxation             = " << relTime_ << std::endl
+      << me_ << "Calls to separate              = " << sStats_.iters << std::endl
+      << me_ << "Tangent cuts added             = " << sStats_.tangentcuts
       << std::endl;
+  out.precision(p);
 }

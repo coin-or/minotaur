@@ -341,8 +341,13 @@ void SimpleTransformer::recursRef_(const CNode* node, LinearFunctionPtr& lf,
       v = vl;
     } else if(!lfr && !vr) {
       d = dl / dr;
-      lf = lfl->clone();
-      lf->multiply(1.0 / dr);
+      if (lfl) {
+        lf = lfl->clone();
+        lf->multiply(1.0 / dr);
+      } else if (vl) {
+        lf = new LinearFunction();
+        lf->addTerm(vl, 1.0 / dr);
+      }    
     } else {
       CGraphPtr cg = (CGraphPtr) new CGraph();
       CNode* n2 = 0;

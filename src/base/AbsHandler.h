@@ -1,4 +1,4 @@
-////
+//
 //     Minotaur -- It's only 1/2 bull
 //
 //     (C)opyright 2010 - 2025 The Minotaur Team.
@@ -13,10 +13,13 @@
 #ifndef MINOTAURABSHANDLER_H
 #define MINOTAURABSHANDLER_H
 
+#include <cmath>
 #include "Handler.h"
 #include "Types.h"
 
 namespace Minotaur {
+
+  class Timer;
 
   class AbsHandler : public Handler {
   public:
@@ -25,7 +28,8 @@ namespace Minotaur {
 
     /**
      * Register y = |x| with the handler.
-     * sense: 'E' (y = |x|), 'L' (y >= |x|), 'G' (y <= |x|)
+     * ivar: input variable x, ovar: output variable y.
+     * Only sense 'E' (y = |x|) is supported.
      */
     void addConstraint(ConstraintPtr newcon, ConstVariablePtr ivar,
                        ConstVariablePtr ovar, char sense = 'E');
@@ -68,17 +72,31 @@ namespace Minotaur {
     void writeStats(std::ostream &out) const override;
 
   private:
-    struct AbsCons {
-      ConstraintPtr con;     ///< Original constraint
-      VariablePtr iv;        ///< Input variable x
-      VariablePtr ov;        ///< Output variable y
-      VariablePtr riv;       ///< Relaxation var for x
-      VariablePtr rov;       ///< Relaxation var for y
-      char sense;            ///< 'L','G','E'
-      ConstraintPtr secCon;  ///< Upper-side row (chord), rewritten at every node
+    // Per-constraint data for y = |x|
+    struct AbsCons
+    {
+      ConstraintPtr con;         ///< Original constraint
+      ConstVariablePtr iv;       ///< Input variable x
+      ConstVariablePtr ov;       ///< Output variable y
+      VariablePtr riv;           ///< Relaxation var for x
+      VariablePtr rov;           ///< Relaxation var for y
+      char sense;                ///< only 'E' is used
+      ConstraintPtr secCon;      ///< Upper-side row (chord), rewritten at nodes
+      // ConstraintVector linCons;  // not needed: y >= +-x are global, never modified
+      double lastLb;             ///< bounds of x the secant was last built with
+      double lastUb;
 
-      AbsCons(ConstraintPtr c, VariablePtr i, VariablePtr o, char s)
-        : con(c), iv(i), ov(o), riv(0), rov(0), sense(s), secCon(0)
+      AbsCons(ConstraintPtr newcon, ConstVariablePtr ivar,
+              ConstVariablePtr ovar, char s)
+        : con(newcon),
+          iv(ivar),
+          ov(ovar),
+          riv(0),
+          rov(0),
+          sense(s),
+          secCon(0),
+          lastLb(NAN),
+          lastUb(NAN)
       {
       }
     };
@@ -87,25 +105,80 @@ namespace Minotaur {
     typedef std::vector<AbsConsPtr> AbsConsVec;
     typedef AbsConsVec::iterator AbsConsIter;
 
-    struct AbsPresolveStats {
+    // All abs constraints data
+    AbsConsVec consd_;
+
+    // For printing
+    static const std::string me_;
+
+    // Stats to store separation data -- not required: no separation
+    // struct SepaStats {
+    //   int iters;       ///> Number of times separate called.
+    //   int tangentcuts; ///> Number of total cuts added.
+    //   int optcuts;     ///> Number of optional cuts added.
+    //   int optrem;      ///> Number of optional cuts removed.
+    //   double time;     ///> Total time used in separation
+    // };
+
+    // Presolve statistics container
+    struct AbsPresolveStats
+    {
       UInt iters;
+      double time;
+      // UInt conDel;   // not used
       UInt vBnd;
-      AbsPresolveStats() : iters(0), vBnd(0) {}
+      // UInt nMods;    // not used
+
+      AbsPresolveStats()
+        : iters(0),
+          time(0.0),
+          vBnd(0)
+      {
+      }
     };
 
-    AbsConsVec consd_;
-    static const std::string me_;
+    struct BoundTighteningStats
+    {
+      int dlb;   ///> constraints whose x has an infinite lb
+      int dub;   ///> constraints whose x has an infinite ub
+      // int niters;     // not used
+      // int nLP;        // not used
+      // double timeLP;  // not used
+    };
+
+    BoundTighteningStats bStats_;
     AbsPresolveStats pStats_;
+    // SepaStats sStats_;   // not required: no separation
+
+    // double LBd_;   // not required: |x| has no domain restriction
+    double UBd_;      ///< |bound| above this counts as infinite
+
+    // double bTol_;  // not used
+    // EnvPtr env_;   // not used
+    // ProblemPtr orig_;  // not used
+    // ConstraintVector optCuts_;  // not used
+    // double aTol_;  // not used: no cuts
+    // double rTol_;  // not used
+
     double eTol_;   ///< violation tolerance (feasibility, branching)
     double vTol_;   ///< lb and ub closer than this are treated as equal
     ProblemPtr p_;
     LoggerPtr log_;
+    const Timer *timer_;   ///< shared timer from Environment
+    double relTime_;       ///< time in relaxInitInc + relaxNodeInc
+
+    /**
+     * Build (init = true) or update (init = false) the relaxation of one
+     * constraint: secant row at every call, y >= +-x rows once at the root.
+     * After branching at x = 0 the relaxation is exact.
+     */
+    void relaxAbs_(AbsCons &cd, RelaxationPtr rel, bool init);
 
     // y >= x and y >= -x: global and exact, added once at the root
     void addLin_(AbsCons &cd, RelaxationPtr rel);
 
     // Row y - m*x <= c valid on the current bounds of x. Created at the root,
-    // overwritten at every node; a free row if no valid upper side exists.
+    // overwritten at later nodes; a free row if no valid upper side exists.
     void addSecant_(AbsCons &cd, RelaxationPtr rel);
 
     // Violation of y = |x|; 0 if x is on one side of 0 (relaxation exact)
@@ -116,6 +189,12 @@ namespace Minotaur {
 
     int updatePBnds_(VariablePtr p, double newlb, double newub,
                      bool *changed);
+
+    // Propagate over all constraints. Returns true if infeasible.
+    bool varBndsFromCons_(bool *changed);
+
+    // separation: addTangent_ / addCut_ / getBrPoint_ not required
+    // (relaxation is exact after branching at x = 0)
   };
 
   typedef AbsHandler *AbsHandlerPtr;

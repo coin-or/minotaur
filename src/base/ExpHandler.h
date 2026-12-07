@@ -17,6 +17,8 @@
 
 #include "Handler.h"
 #include "Types.h"
+#include <cmath>
+#include "Timer.h"
 namespace Minotaur {
 
   class Engine;
@@ -33,7 +35,6 @@ namespace Minotaur {
   public:
     // Constructor
     ExpHandler(EnvPtr env, ProblemPtr problem);
-    ExpHandler(EnvPtr env, ProblemPtr problem, ProblemPtr orig_);
     // Destructor
     ~ExpHandler();
 
@@ -47,7 +48,7 @@ namespace Minotaur {
                        ConstVariablePtr ovar, char sense = 'E');
 
     // base class method—not used here
-    void addConstraint(ConstraintPtr) { assert(0); }
+    void addConstraint(ConstraintPtr) override { assert(0); }
 
    
     // Full relaxation (unused)
@@ -113,6 +114,9 @@ namespace Minotaur {
       char sense;                ///< 'L','G','E'
       ConstraintPtr secCon;      ///< Secant constraint
       ConstraintVector linCons;  ///< Linearization constraints
+      double lastLb;           ///< To add secant only when variable bound changes
+      double lastUb;
+      double lastCutX;         ///< x of the last separation tangent
 
       ExpCons(ConstraintPtr newcon, ConstVariablePtr ivar,
               ConstVariablePtr ovar, char s)
@@ -123,7 +127,10 @@ namespace Minotaur {
           rov(0),
           sense(s),
           secCon(0),
-          linCons()
+          linCons(),
+          lastLb(NAN),
+          lastUb(NAN),
+          lastCutX(NAN)
       {
       }
     };
@@ -147,10 +154,6 @@ namespace Minotaur {
     double time;     ///> Total time used in separation
   };
 
-
-    // ---------------------------------------------------------
-    // Presolve statistics containers
-    // ---------------------------------------------------------
     struct ExpPresolveStats
     {
       UInt iters;
@@ -213,15 +216,16 @@ namespace Minotaur {
 
         // Expger
     LoggerPtr log_;
-
+    const Timer *timer_;   ///< shared timer from Environment
+    double relTime_;       ///< time in relaxInitInc + relaxNodeInc
     // Temporary vectors for evaluations
     DoubleVector tmpX_;
     DoubleVector grad_;
 
     
     //separating 
-    void addCut_(VariablePtr x, VariablePtr y, double xval, double yval, 
-                         RelaxationPtr rel, bool& ifcuts); 
+    void addCut_(ExpCons &cd, VariablePtr x, VariablePtr y, double xval,
+                 double yval, RelaxationPtr rel, bool &ifcuts); 
 
 
     //add default bounds for x in y=e^x if no finite bound was added by presolve
@@ -229,23 +233,27 @@ namespace Minotaur {
 
     /**
      * \Add or update linearization cuts for y = e^x around sample points.
-     * \Used for convex underestimators of e^x and equality constraints.
+     * \Used for convex underestimators of e^x 
      */
-    void addLin_(ExpCons &cd, RelaxationPtr rel, DoubleVector &tmpX,
-                 DoubleVector &grad, ModVector &mods, bool init);
+    void addLin_(ExpCons &cd, RelaxationPtr rel);
 
 
     /**
     * \Add or update the secant inequality for y = e^x
     * \Used in both initRelaxFor() and updateRelaxFor()
     */
-    void addSecant_(ExpCons &cd, RelaxationPtr rel, DoubleVector &tmpX,
-                    ModVector &mods, bool init);
+    void addSecant_(ExpCons &cd, RelaxationPtr rel);
+
+
+/**
+    * \Add or update the tangent inequality for y = e^x
+    * \Used in both initRelaxFor() and separation
+    */
+    ConstraintPtr addTangent_(VariablePtr x, VariablePtr y, double x0,
+                                      RelaxationPtr rel);
 
     
-    //Marks duplicate constraint if changed == True
-    void dupRows_(bool *changed);
-    //branching decision
+     //branching decision
     BranchPtr doBranch_(BranchDirection UpOrDown, ConstVariablePtr v,
                         double bvalue);
 
@@ -272,8 +280,7 @@ namespace Minotaur {
      * \Initialize relaxation components for a single exp constraint.
      * \Called when relaxation is constructed at a node.
      */
-    void initRelax_(ExpCons &cd, RelaxationPtr rel, DoubleVector &tmpX,
-                    DoubleVector &grad);
+    void relaxExp_(ExpCons &cd, RelaxationPtr rel, bool init);
 
 
     // For a given y = e^x constraint,
@@ -281,11 +288,7 @@ namespace Minotaur {
     // on y.
     bool propExpBnds_(ExpConsPtr lcd, bool *changed);
 
-    //Deletes duplicate row which was marked by dupRows
-    bool treatDupRows_(ConstraintPtr c1, ConstraintPtr c2, double mult,
-                       bool *changed);
-
-  
+                 
 
     /**
      * \Update the relaxation for a exp constraint when bounds have changed.
@@ -302,10 +305,7 @@ namespace Minotaur {
     int updatePBnds_(VariablePtr p, double newlb, double newub,
                      bool *changed);
 
-    int updatePBnds_(VariablePtr v, double newlb, double newub,
-                             RelaxationPtr rel, bool mod_rel, bool *changed,
-                             ModVector &p_mods, ModVector &r_mods);
-
+ 
 
     bool varBndsFromCons_(bool *changed);
 
