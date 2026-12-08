@@ -6,265 +6,283 @@
 
 /**
  * \file PowHandler.h
- * \brief Implement the handler for functions of type
- * y = x^k
+ * \brief Implement the handler for functions of type y = x^k, k = p/q.
  * \author Neeraj Kumar, IIT Bombay
  */
 
 #ifndef MINOTAURPOWHANDLER_H
 #define MINOTAURPOWHANDLER_H
 
+#include <cassert>
+#include <cmath>
 #include "Handler.h"
 #include "Types.h"
 
 namespace Minotaur {
 
-  class Engine;
   class Function;
   class LinearFunction;
-  class Objective;
-  class Problem;
+  class Timer;
   typedef LinearFunction *LinearFunctionPtr;
-  typedef Objective *ObjectivePtr;
+
 
   class PowHandler : public Handler {
+
   public:
     // Constructor
     PowHandler(EnvPtr env, ProblemPtr problem);
-    PowHandler(EnvPtr env, ProblemPtr problem, ProblemPtr orig_);
-    
     // Destructor
     ~PowHandler();
 
+    /**
+     * Register a power constraint with the handler.
+     * ivar: input variable x
+     * ovar: output variable y
+     * degree: exponent k of y = x^k (any real except 0)
+     * sense: only 'E' (y = x^k) is supported
+     */
     void addConstraint(ConstraintPtr newcon, ConstVariablePtr ivar,
                        ConstVariablePtr ovar, double degree, char sense = 'E');
-    //base method
-    void addConstraint(ConstraintPtr) { assert(0); }
-    
-    //Does nothing
-    void relaxInitFull(RelaxationPtr, SolutionPool *, bool *) {}
-    //Does Nothing
-    void relaxInitInc(RelaxationPtr rel, SolutionPool *, bool *is_inf);
+
+    // base class method - not used here
+    void addConstraint(ConstraintPtr) override { assert(0); }
+
+    // Full relaxation (unused)
+    void relaxInitFull(RelaxationPtr, SolutionPool *, bool *) override {}
+
+    // Create initial relaxation at root
+    void relaxInitInc(RelaxationPtr rel, SolutionPool *, bool *is_inf) override;
+
     bool isFeasible(ConstSolutionPtr sol, RelaxationPtr relaxation,
-                    bool &should_prune, double &inf_meas);
-    //Checks if Cutting plane can be added or not based on convexity/concavity
+                    bool &should_prune, double &inf_meas) override;
+
+    // Separation: tangents, only for functions that have a single curvature
+    // on their whole domain (a tangent is then valid at every node)
     void separate(ConstSolutionPtr sol, NodePtr node, RelaxationPtr rel,
                   CutManager *cutman, SolutionPoolPtr s_pool,
                   ModVector &p_mods, ModVector &r_mods, bool *sol_found,
-                  SeparationStatus *status);
+                  SeparationStatus *status) override;
 
-    void relaxNodeFull(NodePtr, RelaxationPtr, bool *) {}
+    // Full relaxation at a node (unused)
+    void relaxNodeFull(NodePtr, RelaxationPtr, bool *) override {}
 
-  //Update the relaxation at each node
-    void relaxNodeInc(NodePtr node, RelaxationPtr rel, bool *isInfeasible);
+    // Incremental relaxation at a node.
+    void relaxNodeInc(NodePtr node, RelaxationPtr rel, bool *isInfeasible) override;
 
+    // Branching candidates.
     void getBranchingCandidates(RelaxationPtr rel, const DoubleVector &x,
                                 ModVector &mods, BrVarCandSet &cands,
-                                BrCandVector &gencands, bool &is_inf);
+                                BrCandVector &gencands, bool &is_inf) override;
 
+    // Branch modification for a variable.
     ModificationPtr getBrMod(BrCandPtr cand, DoubleVector &x,
-                             RelaxationPtr rel, BranchDirection dir);
+                             RelaxationPtr rel, BranchDirection dir) override;
 
+    // Generate branches.
     Branches getBranches(BrCandPtr cand, DoubleVector &x, RelaxationPtr rel,
-                         SolutionPoolPtr s_pool);
+                         SolutionPoolPtr s_pool) override;
 
-    SolveStatus presolve(PreModQ *pre_mods, bool *changed, Solution **sol);
+    // Top-level presolve.
+    SolveStatus presolve(PreModQ *pre_mods, bool *changed, Solution **sol) override;
 
+    // Node-level presolve.
     bool presolveNode(RelaxationPtr p, NodePtr node, SolutionPoolPtr s_pool,
-                      ModVector &p_mods, ModVector &r_mods);
+                      ModVector &p_mods, ModVector &r_mods) override;
 
+    // Name of the handler.
     std::string getName() const override;
+
+    // Stats
     void writeStats(std::ostream &out) const override;
+
 
   private:
 
-  //  
-     enum PowCurvature { PC_CONVEX, PC_CONCAVE, PC_MIXED };
- 
-    enum PowType {
-      POS_OO,
-      POS_OE,
-      POS_EO, 
-      NEG_OO,  
-      NEG_OE,
-      NEG_EO,
-    };
-/// Max number of two-point cuts any single branch emits.
-/// buildPosEO_LT1_'s crossing-zero branch is the largest: 3.
-static const size_t POW_NUM_PT_SLOTS = 3;
+    // For x < 0, an odd power keeps the sign and an even power uses |x|.
+    // RootPower uses x >= 0 (x > 0 for a negative exponent). It covers
+    // even denominators and exponents with no small rational match.
+    enum PowType { EvenPower, OddPower, RootPower };
 
-/// Max number of tangent cuts any single branch emits.
-static const size_t POW_NUM_TAN_SLOTS = 3;
-    struct PowCons {
-      ConstraintPtr con;         
-      ConstVariablePtr iv;       
-      ConstVariablePtr ov;
-      double k;
-      int p;
-      int q;
-      PowType type;
-      VariablePtr riv;           
-      VariablePtr rov;           
-      char sense;                
-      std::vector<ConstraintPtr> ptCons;    // cuts through two points, by slot
-      std::vector<ConstraintPtr> tanCons;   // cuts tangent at a point, by slot
+    // LowerRow means y >= slope*x + intercept. UpperRow means y <= it.
+    enum RowSide { LowerRow, UpperRow, EqualRow, FreeRow };
+
+    // Rows of the relaxation owned by one constraint (slot 0: secant/chord,
+    // slots 1-3: tangents, or the lines of an inflection/cusp envelope)
+    static const size_t nRows_ = 4;
+
+    // Per-constraint data for power constraints
+    struct PowCons
+    {
+      ConstraintPtr con_;         ///< Original constraint
+      ConstVariablePtr iv_;       ///< Input variable x
+      ConstVariablePtr ov_;       ///< Output variable y
+      VariablePtr riv_;           ///< Relaxation var for x
+      VariablePtr rov_;           ///< Relaxation var for y
+      double k_;                  ///< exponent
+      PowType type_;              ///< see PowType
+      bool globTan_;              ///< f is convex (or concave) on its whole domain
+      double ratio_;              ///< root in (0,1) used by the envelope lines
+      ConstraintPtr rows_[nRows_]; ///< relaxation rows, 0 if not created
+      double lastLb_;             ///< bounds of x the rows were last built with
+      double lastUb_;
       PowCons(ConstraintPtr newcon, ConstVariablePtr ivar,
-                ConstVariablePtr ovar, double degree, int num, int den, PowType t, char s)
-        : con(newcon), iv(ivar), ov(ovar), k(degree), p(num), q(den) , type(t) ,riv(0), rov(0),
-          sense(s) {}
+              ConstVariablePtr ovar, double degree)
+        : con_(newcon),
+          iv_(ivar),
+          ov_(ovar),
+          riv_(0),
+          rov_(0),
+          k_(degree),
+          type_(RootPower),
+          globTan_(false),
+          ratio_(0.0),
+          lastLb_(NAN),
+          lastUb_(NAN)
+      {
+        for (size_t i = 0; i < nRows_; ++i) {
+          rows_[i] = 0;
+        }
+      }
     };
- PowCurvature getCurvature_(const PowCons &cd, double xlb, double xub) const;
 
     typedef PowCons *PowConsPtr;
     typedef std::vector<PowConsPtr> PowConsVec;
-    typedef PowConsVec::iterator PowConsIter;
 
+    // All power constraints data
     PowConsVec consd_;
+
+    // For printing
     static const std::string me_;
-bool sepIsGlobal_(const PowCons &cd) const;
+
+    // Stats to store separation data
     struct SepaStats {
-      int iters;       
-      int tangentcuts; 
-      int optcuts;     
-      int optrem;      
-      double time;     
+      int iters_;       ///<  Number of times separate called.
+      int tanCuts_; ///<  Number of total cuts added.
+      double time_;     ///<  Total time used in separation
     };
 
-    struct PowPresolveStats {
-      UInt iters;
-      double time;
-      UInt conDel;
-      UInt vBnd;
-      UInt nMods;
-      PowPresolveStats() : iters(0), time(0.0), conDel(0), vBnd(0), nMods(0) {}
+    // Presolve statistics container
+    struct PowPresolveStats
+    {
+      UInt iters_;
+      double time_;
+      UInt vBnd_;
+
+      PowPresolveStats()
+        : iters_(0),
+          time_(0.0),
+          vBnd_(0)
+      {
+      }
     };
 
-    struct BoundTighteningStats {
-      int niters;
-      int nLP;
-      int dlb;
-      int dub;
-      double timeLP;
+    struct BoundTighteningStats
+    {
+      int dlb_;   ///<  constraints where LBd_ replaced the lb of x
+      int dub_;   ///<  constraints where UBd_ replaced the ub of x
     };
 
     BoundTighteningStats bStats_;
     PowPresolveStats pStats_;
     SepaStats sStats_;
 
+    // Default bounds: x is assumed to lie in [LBd_, UBd_]. A bound at one
+    // of these values is treated as "infinite" when building rows.
     double LBd_;
     double UBd_;
-    double bTol_;
-    EnvPtr env_;
-    ProblemPtr orig_;
-    ConstraintVector optCuts_;
-    double aTol_;
-    double rTol_;
-    double eTol_;
-    double vTol_;
+
+    double bTol_;   // bound update tolerance (also: rows kept if bounds tighten by <= bTol_)
+    double aTol_;   // separation tolerance
+    double fTol_;   // feasibility / branching tolerance
+    double zTol_;   // x = 0 guard: |x| >= zTol_ for k < 0, slope guard for 0 < k < 1
+
+    // Problem pointer to the transformed problem
     ProblemPtr p_;
+
+    // Logger
     LoggerPtr log_;
-    DoubleVector tmpX_;
-    DoubleVector grad_;
+    const Timer *timer_;   ///< shared timer from Environment
+    double relTime_;       ///< time in relaxInitInc + relaxNodeInc
 
 
-private:
-  void relaxSlot_(PowCons &cd, RelaxationPtr rel,
-                std::vector<ConstraintPtr> &slots, size_t slot,
-                ModVector &mods);
+    // x is at a default bound, i.e. unbounded for practical purposes
+    bool isDefBnd_(double x) const { return x <= LBd_ || x >= UBd_; }
 
-  void relaxSlotsFrom_(PowCons &cd, RelaxationPtr rel,
-                     std::vector<ConstraintPtr> &slots,
-                     size_t from, size_t to, ModVector &mods); 
-  void addCutByTan_(PowCons &cd, RelaxationPtr rel, double xv, int bound_dir,
-                  ModVector &mods, size_t slot);
-  void addCutByPts_(PowCons &cd, RelaxationPtr rel, double xlb, double xub,
-                  int bound_dir, ModVector &mods, bool init, size_t slot);
-  void linearize_(PowCons &cd, RelaxationPtr rel, ModVector &mods, bool init);
+    // f(x) and f'(x) for x^k with the sign convention of PowType
+    double value_(const PowCons &cd, double x) const;
+    double slope_(const PowCons &cd, double x) const;
 
-  void buildPosEO_GT1_(PowCons &cd, RelaxationPtr rel, ModVector &mods, bool init);
-  void buildPosEO_LT1_(PowCons &cd, RelaxationPtr rel, ModVector &mods, bool init);
-  
-  void buildPosOO_GT1_(PowCons &cd, RelaxationPtr rel, ModVector &mods, bool init);
-  void buildPosOO_LT1_(PowCons &cd, RelaxationPtr rel, ModVector &mods, bool init);
-  
-  void buildPosOE_GT1_(PowCons &cd, RelaxationPtr rel, ModVector &mods, bool init);
-  void buildPosOE_LT1_(PowCons &cd, RelaxationPtr rel, ModVector &mods, bool init);
-  
-  void buildNegEO_(PowCons &cd, RelaxationPtr rel, ModVector &mods, bool init);
-  void buildNegOO_(PowCons &cd, RelaxationPtr rel, ModVector &mods, bool init);
-  void buildNegOE_(PowCons &cd, RelaxationPtr rel, ModVector &mods, bool init);
+    /**
+     * Write the row  y - m x >= c (ge), <= c (le), both (fixed), or free.
+     * slot >= 0: create or overwrite rows[slot]; slot < 0: always a new row
+     * (separation). Returns false (row freed / not added) if m or c is not
+     * a usable number.
+     */
+    bool setRow_(PowCons &cd, RelaxationPtr rel, int slot, double m, double c,
+                 RowSide side);
 
+    /**
+     * Build (init = true) or update (init = false) the relaxation of a
+     * single power constraint. Called from relaxInitInc() and relaxNodeInc().
+     */
+    void relaxPow_(PowCons &cd, RelaxationPtr rel, bool init);
 
-  double computeWStar_(double k) const; // Newton-Raphson solver
+    // chord of f on [l,u] (slot 0): over-estimator if convex, else under
+    void addSecant_(PowCons &cd, RelaxationPtr rel, double l, double u,
+                    bool convex);
 
-  double computeWCross_(double k) const; 
+    // three tangents (slots 1-3) at the end points and at the point where
+    // the end tangents meet
+    void addLin_(PowCons &cd, RelaxationPtr rel, double l, double u,
+                 bool convex);
 
+    // box contains 0 and f changes curvature there (odd, even k<1): the
+    // convex/concave envelope is built from chords through (0,0) or from
+    // chords tangent to the curve
+    void addMixed_(PowCons &cd, RelaxationPtr rel, double l, double u);
 
+    // separating: tangent at the LP point, only if globTan_
+    void addCut_(PowCons &cd, double xval, double yval, RelaxationPtr rel,
+                 bool &ifcuts);
 
+    // returns the violation of y = x^k at the solution x
+    double getViol_(const PowCons &cd, const double *x) const;
 
+    // New upper bound (down branch) and lower bound (up branch) of x
+    void getBrBnds_(VariablePtr v, double xval, double &dn, double &up) const;
 
+    // derive bounds on y from bounds on x and on x from bounds on y
+    bool propPowBnds_(PowConsPtr cd, bool *changed);
 
+    /// Update problem bounds
+    int updatePBnds_(VariablePtr p, double newlb, double newub,
+                     bool *changed);
 
+    // Domain of x (x >= 0 for q even, |x| >= zTol_ for k < 0) and default
+    // bounds LBd_/UBd_ where the bound is not given. True if infeasible.
+    bool addDefaultPowBounds_(PowConsPtr cd, bool *changed);
 
-
-    
-  //Add cuts after separate_ function is called 
-    void addCut_(VariablePtr x, VariablePtr y, double xval, double yval, 
-                 RelaxationPtr rel, bool& ifcuts, PowCons *cd); 
-
-  //Add Secant at root and other node for y=1/x
-    void addSecant_(PowCons &cd, RelaxationPtr rel, DoubleVector &tmpX,
-                    ModVector &mods, bool init);
-  // delete duplicate constraint
-    void dupRows_(bool *changed);
-  //select branching point for a variable based on its domain 
-    BranchPtr doBranch_(BranchDirection UpOrDown, ConstVariablePtr v, double bvalue);
-  // returns violation in y-1/x
-    double getViol_(const PowCons &cd, const DoubleVector &x) const;
-     //Check Feasibility of y=1/x
-    bool isFeasible_(ConstSolutionPtr sol, RelaxationPtr relaxation,
-                     bool &should_prune, double &inf_meas);
-    // Creates root relaxation
-    void initRelax_(PowCons &cd, RelaxationPtr rel, DoubleVector &tmpX,
-                    DoubleVector &grad);
-    //from bound on y->x to bound on x->y
-    bool propPowBnds_(PowConsPtr lcd, bool *changed);
-
-    bool propPosEvenBnds_(PowConsPtr cd, bool *changed);
-    bool propPosMonotonicBnds_(PowConsPtr cd, bool *changed);
-    bool propNegEvenBnds_(PowConsPtr cd, bool *changed);
-    bool propNegMonotonicBnds_(PowConsPtr cd, bool *changed);
-    //marks dup row for deletion
-    bool treatDupRows_(ConstraintPtr c1, ConstraintPtr c2, double mult,
-                       bool *changed);
-    // Update the node relaxation by changing the bound 
-    void updateRelax_(PowCons &cd, RelaxationPtr rel, DoubleVector &tmpX,
-                      DoubleVector &grad, ModVector &mods);
-
-    int updatePBnds_(VariablePtr p, double newlb, double newub, bool *changed);
-    int updatePBnds_(VariablePtr v, double newlb, double newub,
-                     RelaxationPtr rel, bool mod_rel, bool *changed,
-                     ModVector &p_mods, ModVector &r_mods);
-
+    // Propagate over all constraints. Returns true if infeasible.
     bool varBndsFromCons_(bool *changed);
-    // Mathematical Evaluators
-    double getF_(double xv, double k, PowType type) const;
-    double getDf_(double xv, double k, PowType type) const;
-    double getD2f_(double xv, double k, PowType type) const;
-    
-    // Safety and Validation Helpers
-    double safeX_(double xv, double k) const;
 
-    
-    // Tangent Helpers
-    double getMid_(double xlb, double xub, double k, PowType type) const;
-    void addTan_(PowCons &cd, double xv, RelaxationPtr rel);
 
-    // Secant Helpers
-    bool prepSecantDomain_(double &xlb, double &xub, double k, PowType type) const;
-    void applySecantCut_(PowCons &cd, double xlb, double xub, RelaxationPtr rel, 
-                         ModVector &mods, bool init);
+    /**
+   * Root s in (0,1) of
+   *   odd power:  G(s) = k s^(k-1) + (k-1) s^k - 1   (odd x^k, k != 1)
+   *   even power:  H(s) = s^k + k s + k - 1           (|x|^k, 0 < k < 1)
+   *
+   * G: the tangent to x^k at t = -s*a passes through (a, a^k).
+   * H: the tangent to |x|^k at -L meets the other branch at x = s*L.
+   * Both are strictly monotone on (0,1) and change sign, so the root is
+   * unique, and the sign as s -> 0 is known analytically. Bisection on that
+   * bracket never evaluates the end points (where s^(k-1) may blow up).
+   * Called once per constraint, not per node.
+   */
+
+    double rootInUnit_(double k, bool oddPower);
+
   };
 
 }  // namespace Minotaur
+
 #endif  // MINOTAURPOWHANDLER_H
