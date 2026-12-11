@@ -816,10 +816,8 @@ bool PowHandler::addDefaultPowBounds_(PowConsPtr cd, bool *changed)
   VariablePtr x = (VariablePtr) cd->iv_;
   double lb = x->getLb();
   double ub = x->getUb();
-  double nlb = std::max(lb, LBd_);
-  double nub = std::min(ub, UBd_);
-
-  if (cd->type_ == RootPower) {
+  double nlb = std::isfinite(lb) ? lb : LBd_;
+  double nub = std::isfinite(ub) ? ub : UBd_;  if (cd->type_ == RootPower) {
     // x^(p/q), q even: x >= 0 (x > 0 for k < 0)
     nlb = std::max(nlb, (cd->k_ < 0.0) ? zTol_ : 0.0);
   } else if (cd->k_ < 0.0) {
