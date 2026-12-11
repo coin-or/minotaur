@@ -23,6 +23,7 @@
 #include "PowHandler.h"
 #include "Function.h"
 #include "LinMods.h"
+#include "LinConMod.h"
 #include "Logger.h"
 #include "Node.h"
 #include "Relaxation.h"
@@ -35,7 +36,39 @@ using namespace Minotaur;
 
 const std::string PowHandler::me_ = "PowHandler: ";
 
-  
+/**
+ * Root s in (0,1) of
+ *   odd power:  G(s) = k s^(k-1) + (k-1) s^k - 1   (odd x^k, k != 1)
+ *   even power:  H(s) = s^k + k s + k - 1           (|x|^k, 0 < k < 1)
+ *
+ * G: the tangent to x^k at t = -s*a passes through (a, a^k).
+ * H: the tangent to |x|^k at -L meets the other branch at x = s*L.
+ * Both are strictly monotone on (0,1) and change sign, so the root is
+ * unique, and the sign as s -> 0 is known analytically. Bisection on that
+ * bracket never evaluates the end points (where s^(k-1) may blow up).
+ * Called once per constraint, not per node.
+ */
+double PowHandler::rootInUnit_(double k, bool oddPower) const
+{
+  bool negAtZero = oddPower ? (k > 1.0) : true;
+  double lo = 0.0, hi = 1.0;
+  for (int i = 0; i < 200; ++i) {
+    double mid = 0.5 * (lo + hi);
+    if (mid <= lo || mid >= hi) {
+      break;                       // interval exhausted at double precision
+    }
+    double g = oddPower
+                   ? k * std::pow(mid, k - 1.0) +
+                         (k - 1.0) * std::pow(mid, k) - 1.0
+                   : std::pow(mid, k) + k * mid + k - 1.0;
+    if ((g < 0.0) == negAtZero) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return 0.5 * (lo + hi);
+}
 
 
 PowHandler::PowHandler(EnvPtr env, ProblemPtr problem)
@@ -53,6 +86,7 @@ PowHandler::PowHandler(EnvPtr env, ProblemPtr problem)
     timer_(env->getTimer()),
     relTime_(0.0)
 {
+  setModFlags(true, true);
 }
 
 PowHandler::~PowHandler()
@@ -75,34 +109,38 @@ double PowHandler::slope_(const PowCons &cd, double x) const
 }
 
 bool PowHandler::setRow_(PowCons &cd, RelaxationPtr rel, int slot, double m,
-                         double c, RowSide side)
+                         double c, RowSide side, ModVector *mods)
 {
   ConstraintPtr row = slot >= 0 ? cd.rows_[slot] : nullptr;
   const bool ge = side == LowerRow || side == EqualRow;
   const bool le = side == UpperRow || side == EqualRow;
   bool ok = side != FreeRow && std::fabs(m) < 1e15 && std::fabs(c) < 1e15;
 
-  if (!ok) {
-    // row is not valid (or not wanted) for this box: make it free
-    if (row && (row->getLb() > -INFINITY || row->getUb() < INFINITY)) {
-      LinearFunctionPtr lf = new LinearFunction();
-      lf->addTerm(cd.rov_, 1.0);
-      rel->changeConstraint(row, lf, -INFINITY, INFINITY);
-    }
+  if (slot < 0 && !ok) {
     return false;
   }
-
   LinearFunctionPtr lf = new LinearFunction();
   lf->addTerm(cd.rov_, 1.0);
-  if (m != 0.0) {
+  if (ok && m != 0.0) {
     lf->addTerm(cd.riv_, -m);
+    ok = (lf->getWeight(cd.riv_) == -m);
   }
-  double lb = ge ? c : -INFINITY;
-  double ub = le ? c : INFINITY;
-
-  if (row) {
-    rel->changeConstraint(row, lf, lb, ub);
+  const double lb = ok && ge ? c : -INFINITY;
+  const double ub = ok && le ? c : INFINITY;
+  if (slot < 0 && !ok) {
+    delete lf;
+    return false;
+  }
+  if (row && row->getLb() == lb && row->getUb() == ub &&
+      row->getLinearFunction()->getWeight(cd.riv_) == lf->getWeight(cd.riv_)) {
+    delete lf;
+  } else if (row) {
+    assert(mods);
+    LinConModPtr mod = new LinConMod(row, lf, lb, ub);
+    mod->applyToProblem(rel);
+    mods->push_back(mod);
   } else {
+    assert(!mods || slot < 0);
     ConstraintPtr con = rel->newConstraint(new Function(lf), lb, ub);
     if (slot >= 0) {
       cd.rows_[slot] = con;
@@ -114,79 +152,57 @@ bool PowHandler::setRow_(PowCons &cd, RelaxationPtr rel, int slot, double m,
                              << (le ? " <= " : "") << c << " (slot " << slot
                              << ")" << std::endl;
 #endif
-  return true;
+  return ok;
 }
 
-void PowHandler::relaxPow_(PowCons &cd, RelaxationPtr rel, bool init)
+void PowHandler::relaxPow_(PowCons &cd, RelaxationPtr rel, bool init, ModVector *mods)
 {
-  double l, u;
-  double lowerChange, upperChange;
-  bool fixed, evenConvex, convex;
-  size_t i;
-
   if (init) {
     cd.riv_ = rel->getVariable(cd.iv_->getIndex());
     cd.rov_ = rel->getVariable(cd.ov_->getIndex());
-    cd.lastLb_ = cd.lastUb_ = NAN;
-    for (i = 0; i < nRows_; ++i) {
+    for (size_t i = 0; i < nRows_; ++i) {
       cd.rows_[i] = 0;
     }
   }
 
-  l = cd.riv_->getLb();
-  u = cd.riv_->getUb();
-  fixed = (l == u);
-
-  // After moving to a sibling, either bound may move outward.
-  // Reuse old rows only while the current interval stays inside the old one.
-  // Skip if the box is unchanged, or tightened by at most bTol_ on each side
-  // (never for a fixed box, which needs the equality row below).
-  if (l == cd.lastLb_ && u == cd.lastUb_) {
-    return;
-  }
-  lowerChange = l - cd.lastLb_;
-  upperChange = cd.lastUb_ - u;
-  if (!fixed && lowerChange >= 0.0 && lowerChange <= bTol_ &&
-      upperChange >= 0.0 && upperChange <= bTol_) {
-    return;
-  }
-  cd.lastLb_ = l;
-  cd.lastUb_ = u;
+  double l = cd.riv_->getLb();
+  double u = cd.riv_->getUb();
+  bool fixed = (l == u);
 
   if (cd.k_ == 1.0) {
-    setRow_(cd, rel, 0, 1.0, 0.0, EqualRow);
+    setRow_(cd, rel, 0, 1.0, 0.0, EqualRow, mods);
     return;
   }
 
   if (fixed) {
     // x is a point: y = f(x). Keep the globally valid tangents.
-    setRow_(cd, rel, 0, 0.0, value_(cd, l), EqualRow);
+    setRow_(cd, rel, 0, 0.0, value_(cd, l), EqualRow, mods);
     if (!cd.globTan_) {
-      for (i = 1; i < nRows_; ++i) {
-        setRow_(cd, rel, i, 0.0, 0.0, FreeRow);
+      for (size_t s = 1; s < nRows_; ++s) {
+        setRow_(cd, rel, s, 0.0, 0.0, FreeRow, mods);
       }
     }
     return;
   }
 
-  evenConvex = (cd.type_ == EvenPower && cd.k_ > 1.0);   // convex on all of R
+  bool evenConvex = (cd.type_ == EvenPower && cd.k_ > 1.0);   // convex on all of R
   if (l >= 0.0 || u <= 0.0 || evenConvex) {
     // one curvature on the box. Curvature on x >= 0 is convex for k >= 1 or
-    // k < 0, concave for 0 < k < 1. It is reversed on x <= 0 (even f) or
+    // k < 0, concave for 0 < k < 1. It is mirrored on x <= 0 (even f) or
     // flipped (odd f).
-    convex = (cd.k_ >= 1.0 || cd.k_ < 0.0);
+    bool convex = (cd.k_ >= 1.0 || cd.k_ < 0.0);
     if (cd.type_ == OddPower && l < 0.0) {
       convex = !convex;
     }
-    addSecant_(cd, rel, l, u, convex);
-    // Globally valid tangents are built only at the root (and later through
-    // separation). Otherwise they depend on the box.
+    addSecant_(cd, rel, l, u, convex, mods);
+    // Build globally valid tangents at the root (and
+    // later through separation). Otherwise they depend on the box.
     if (init || !cd.globTan_) {
-      addLin_(cd, rel, l, u, convex);
+      addLin_(cd, rel, l, u, convex, mods);
     }
     return;
   }
-  addMixed_(cd, rel, l, u);
+  addMixed_(cd, rel, l, u, mods);
 }
 
 void PowHandler::relaxInitInc(RelaxationPtr rel,
@@ -196,6 +212,12 @@ void PowHandler::relaxInitInc(RelaxationPtr rel,
   double stime = timer_->query();
   for (PowCons *cd : consd_) {
     relaxPow_(*cd, rel, true);
+    // Reserve inactive rows so a child can activate and undo them.
+    for (size_t slot = 0; slot < nRows_; ++slot) {
+      if (!cd->rows_[slot]) {
+        setRow_(*cd, rel, slot, 0.0, 0.0, FreeRow);
+      }
+    }
   }
   *is_inf = false;
   relTime_ += timer_->query() - stime;
@@ -217,7 +239,13 @@ void PowHandler::relaxNodeInc(NodePtr node,
         << cd->riv_->getName() << " box=[" << cd->riv_->getLb() << ","
         << cd->riv_->getUb() << "]" << std::endl;
 #endif
-    relaxPow_(*cd, rel, false);
+    if (modRel_) {
+      ModVector mods;
+      relaxPow_(*cd, rel, false, &mods);
+      for (ModificationPtr mod : mods) {
+        node->addRMod(mod);
+      }
+    }
   }
 
   *is_infeasible = false;
@@ -225,7 +253,7 @@ void PowHandler::relaxNodeInc(NodePtr node,
 }
 
 void PowHandler::addSecant_(PowCons &cd, RelaxationPtr rel, double l, double u,
-                            bool convex)
+                            bool convex, ModVector *mods)
 {
   double fl = value_(cd, l);
   double fu = value_(cd, u);
@@ -240,11 +268,11 @@ void PowHandler::addSecant_(PowCons &cd, RelaxationPtr rel, double l, double u,
     m = (fu - fl) / (u - l);
     c = fl - m * l;
   }
-  setRow_(cd, rel, 0, m, c, convex ? UpperRow : LowerRow);
+  setRow_(cd, rel, 0, m, c, convex ? UpperRow : LowerRow, mods);
 }
 
 void PowHandler::addLin_(PowCons &cd, RelaxationPtr rel, double l, double u,
-                         bool convex)
+                         bool convex, ModVector *mods)
 {
   double a = l, b = u, pts[3];
   size_t n = 0;
@@ -280,14 +308,14 @@ void PowHandler::addLin_(PowCons &cd, RelaxationPtr rel, double l, double u,
   for (size_t i = 0; i < 3; ++i) {
     if (i < n) {
       double d = slope_(cd, pts[i]);
-      setRow_(cd, rel, i + 1, d, value_(cd, pts[i]) - d * pts[i], convex ? LowerRow : UpperRow);
+      setRow_(cd, rel, i + 1, d, value_(cd, pts[i]) - d * pts[i], convex ? LowerRow : UpperRow, mods);
     } else {
-      setRow_(cd, rel, i + 1, 0.0, 0.0, FreeRow);
+      setRow_(cd, rel, i + 1, 0.0, 0.0, FreeRow, mods);
     }
   }
 }
 
-void PowHandler::addMixed_(PowCons &cd, RelaxationPtr rel, double l, double u)
+void PowHandler::addMixed_(PowCons &cd, RelaxationPtr rel, double l, double u, ModVector *mods)
 {
   size_t used = 0;
   double ratio = cd.ratio_;
@@ -295,21 +323,21 @@ void PowHandler::addMixed_(PowCons &cd, RelaxationPtr rel, double l, double u)
   // chord through two points; free if one is at a default bound
   auto setChord = [&](size_t slot, double firstX, double secondX, RowSide side) {
     if (isDefBnd_(firstX) || isDefBnd_(secondX)) {
-      setRow_(cd, rel, slot, 0.0, 0.0, FreeRow);
+      setRow_(cd, rel, slot, 0.0, 0.0, FreeRow, mods);
       return;
     }
     double fa = value_(cd, firstX);
     double m = (value_(cd, secondX) - fa) / (secondX - firstX);
-    setRow_(cd, rel, slot, m, fa - m * firstX, side);
+    setRow_(cd, rel, slot, m, fa - m * firstX, side, mods);
   };
   // tangent at x0
   auto setTangent = [&](size_t slot, double x0, RowSide side) {
     if (isDefBnd_(x0)) {
-      setRow_(cd, rel, slot, 0.0, 0.0, FreeRow);
+      setRow_(cd, rel, slot, 0.0, 0.0, FreeRow, mods);
       return;
     }
     double d = slope_(cd, x0);
-    setRow_(cd, rel, slot, d, value_(cd, x0) - d * x0, side);
+    setRow_(cd, rel, slot, d, value_(cd, x0) - d * x0, side, mods);
   };
 
   if (cd.type_ == OddPower && cd.k_ > 0.0) {
@@ -317,7 +345,7 @@ void PowHandler::addMixed_(PowCons &cd, RelaxationPtr rel, double l, double u)
     // anchor) and touches the curve at p = -ratio*anchor on the other side of 0.
     // If p is outside the box, the chord of the box is the tight line.
     // k > 1: concave for x < 0, convex for x > 0; k < 1: the other way round.
-    double upperAnchor = (cd.k_ > 1.0) ? u : l;   // anchor of the over-estimator for k > 1
+    double upperAnchor = (cd.k_ > 1.0) ? u : l;   // anchor of the over-estimator
     double lowerAnchor = (cd.k_ > 1.0) ? l : u;   // anchor of the under-estimator
     setChord(0, upperAnchor, std::min(std::max(-ratio * upperAnchor, l), u), UpperRow);
     setChord(1, lowerAnchor, std::min(std::max(-ratio * lowerAnchor, l), u), LowerRow);
@@ -350,7 +378,7 @@ void PowHandler::addMixed_(PowCons &cd, RelaxationPtr rel, double l, double u)
   // Disable any unused rows left by the previous node.
 
   for (size_t i = used; i < nRows_; ++i) {
-    setRow_(cd, rel, i, 0.0, 0.0, FreeRow);
+    setRow_(cd, rel, i, 0.0, 0.0, FreeRow, mods);
   }
 }
 
@@ -408,6 +436,7 @@ void PowHandler::addConstraint(ConstraintPtr newcon,
   Handler::addConstraint(newcon);
 
   // Try denominators in order to recover p/q in lowest terms.
+  // If none matches, use the nonnegative domain.
   long p = 1, q = 2;
   for (long d = 1; d <= 1000; ++d) {
     double pd = degree * (double) d;
@@ -634,135 +663,150 @@ Branches PowHandler::getBranches(BrCandPtr cand,
   return branches;
 }
 
-bool PowHandler::propPowBnds_(PowConsPtr cd, bool *changed)
+// Bounds here are magnitudes. At zero, a negative exponent has limit +inf.
+void PowHandler::powRange_(double lb, double ub, long double k, double &rlb,
+                           double &rub) const
 {
-  VariablePtr x = (VariablePtr) cd->iv_;   // input variable x
-  VariablePtr y = (VariablePtr) cd->ov_;   // output variable y = x^k
-  double k = cd->k_;
-  double ik = 1.0 / k;
-  double xlb = x->getLb();
-  double xub = x->getUb();
-
-  // x -> y. Monotone on each side of 0, so the extremes are at the end
-  // points, except for the value at 0 of an even f.
-  double fl = value_(*cd, xlb), fu = value_(*cd, xub);
-  double new_ylb = std::min(fl, fu);
-  double new_yub = std::max(fl, fu);
-  if (xlb < 0.0 && xub > 0.0) {
-    if (k < 0.0) {            // pole at 0
-      new_yub = INFINITY;
-      if (cd->type_ == OddPower) {
-        new_ylb = -INFINITY;
-      }
-    } else if (cd->type_ != OddPower) {
-      new_ylb = 0.0;          // minimum of |x|^k
-    }
-  }
-  if (updatePBnds_(y, new_ylb, new_yub, changed) < 0) {
-    return true;
-  }
-
-  // y -> x. y bounds are re-read: they may just have been tightened.
-  double ylb = y->getLb();
-  double yub = y->getUb();
-  double new_xlb = -INFINITY, new_xub = INFINITY;
-
-  if (cd->type_ == OddPower) {
-    // sign(x) = sign(y)
-    if (k > 0.0) {            // increasing
-      new_xlb = std::copysign(std::pow(std::fabs(ylb), ik), ylb);
-      new_xub = std::copysign(std::pow(std::fabs(yub), ik), yub);
-    } else if (ylb > 0.0) {   // y > 0: x > 0, decreasing
-      new_xlb = std::pow(yub, ik);
-      new_xub = std::pow(ylb, ik);
-    } else if (yub < 0.0) {   // y < 0: x < 0
-      new_xlb = -std::pow(-yub, ik);
-      new_xub = -std::pow(-ylb, ik);
-    }
-  } else {
-    // y = |x|^k >= 0 (> 0 if k < 0)
-    if (yub < 0.0 || (k < 0.0 && yub <= 0.0)) {
-      return true;
-    }
-    double a = std::max(ylb, 0.0);
-    // |x| <= r (k > 0: y <= yub; k < 0: y >= ylb)
-    double r = (k > 0.0) ? std::pow(yub, ik) : std::pow(a, ik);
-    // |x| >= q (k > 0: y >= ylb; k < 0: y <= yub)
-    double q = (k > 0.0) ? ((a > 0.0) ? std::pow(a, ik) : 0.0)
-                         : std::pow(yub, ik);
-    new_xub = r;
-    new_xlb = (cd->type_ == RootPower) ? q : -r;
-    if (cd->type_ == EvenPower) {  // |x| >= q excludes (-q, q): usable if the sign is known
-      if (xlb >= 0.0) {
-        new_xlb = q;
-      } else if (xub <= 0.0) {
-        new_xub = -q;
-      }
-    }
-  }
-  return updatePBnds_(x, new_xlb, new_xub, changed) < 0;
+  const double l = k > 0 ? lb : ub;
+  const double u = k > 0 ? ub : lb;
+  const double lo = std::pow(static_cast<long double>(l), k);
+  const double hi = std::pow(static_cast<long double>(u), k);
+  rlb = std::max(0.0, std::nextafter(lo, -INFINITY));
+  rub = std::nextafter(hi, INFINITY);
 }
 
-int PowHandler::updatePBnds_(VariablePtr p,
-                             double newlb,
-                             double newub,
-                             bool *changed)
+void PowHandler::roundIntBnds_(VariablePtr v, double &lb, double &ub) const
 {
-  double lb = p->getLb();
-  double ub = p->getUb();
+  const VariableType t = v->getType();
+  if (t == Binary || t == ImplBin || t == Integer || t == ImplInt) {
+    if (std::isfinite(lb)) {
+      const double n = std::round(lb);
+      lb = std::abs(lb - n) < bTol_ ? n : std::ceil(lb);
+    }
+    if (std::isfinite(ub)) {
+      const double n = std::round(ub);
+      ub = std::abs(ub - n) < bTol_ ? n : std::floor(ub);
+    }
+  }
+}
 
-#if SPEW
-  if (newlb > lb + bTol_ || newub < ub - bTol_) {
-    log_->msgStream(LogDebug2) << me_ << "Tightening bounds for: "
-                               << p->getName() << " (Index: " << p->getIndex()
-                               << ")" << std::endl;
-  }
-#endif
-
-  if (p->getType() == Binary || p->getType() == ImplBin ||
-      p->getType() == Integer || p->getType() == ImplInt) {
-    const double nearestLb = std::round(newlb);
-    const double nearestUb = std::round(newub);
-    newlb = std::fabs(newlb - nearestLb) < bTol_ ? nearestLb : std::ceil(newlb);
-    newub = std::fabs(newub - nearestUb) < bTol_ ? nearestUb : std::floor(newub);
-  }
-
-  // tighten bounds if possible (counted once per variable)
-  bool tightened = false;
-  if (newlb > lb) {
-    lb = newlb;
-    tightened = true;
-  }
-  if (newub < ub) {
-    ub = newub;
-    tightened = true;
-  }
-  if (tightened) {
+void PowHandler::applyNodeBnds_(VariablePtr v, ProblemPtr p, double lb,
+                                double ub, ModVector &mods, bool *changed)
+{
+  if (lb > v->getLb()) {
+    VarBoundModPtr m = new VarBoundMod(v, Lower, lb);
+    m->applyToProblem(p);
+    mods.push_back(m);
     *changed = true;
-    ++pStats_.vBnd_;
+  }
+  if (ub < v->getUb()) {
+    VarBoundModPtr m = new VarBoundMod(v, Upper, ub);
+    m->applyToProblem(p);
+    mods.push_back(m);
+    *changed = true;
+  }
+}
+
+bool PowHandler::propPowBnds_(PowConsPtr cd, bool *changed, RelaxationPtr rel,
+                              ModVector *pmods, ModVector *rmods)
+{
+  VariablePtr x = cd->iv_, y = cd->ov_;
+  VariablePtr rx = rel ? rel->getRelaxationVar(x) : x;
+  VariablePtr ry = rel ? rel->getRelaxationVar(y) : y;
+  double xl = rx->getLb(), xu = rx->getUb();
+  double yl = ry->getLb(), yu = ry->getUb();
+  if (rel && modProb_) {
+    xl = std::max(xl, x->getLb());
+    xu = std::min(xu, x->getUb());
+    yl = std::max(yl, y->getLb());
+    yu = std::min(yu, y->getUb());
   }
 
-  // infeasibility check
-  if (lb > ub + bTol_) {
-#if SPEW
-    log_->msgStream(LogDebug2) << me_ << "Infeasible bounds for variable "
-                               << p->getName() << ": [" << lb << ", " << ub
-                               << "]" << std::endl;
-#endif
+  double nxl = INFINITY, nxu = -INFINITY, nyl = INFINITY, nyu = -INFINITY;
+  const bool pole = cd->k_ < 0.0;
+  for (int sign : {1, -1}) {
+    if (sign < 0 && cd->type_ == RootPower) {
+      continue;
+    }
+    const bool negY = sign < 0 && cd->type_ == OddPower;
+    double ml = sign < 0 ? -xu : xl, mu = sign < 0 ? -xl : xu;   // |x| range
+    double vl = negY ? -yu : yl, vu = negY ? -yl : yu;           // y magnitude
+    double rl, ru, tl, tu;
+    // Retain this handler's guard when the input is restricted to one side.
+    const bool oneSide = cd->type_ == RootPower || xl >= 0 || xu <= 0;
+    ml = std::max(ml, pole && oneSide ? zTol_ : 0.0);
+    vl = std::max(vl, 0.0);
+    if (ml > mu || vl > vu || (pole && (mu == 0 || vu == 0))) {
+      continue;
+    }
+    powRange_(ml, mu, cd->k_, rl, ru);
+    vl = std::max(vl, rl);
+    vu = std::min(vu, ru);
+    if (vl > vu) {
+      continue;
+    }
+    powRange_(vl, vu, 1.0L / cd->k_, rl, ru);
+    ml = std::max(ml, rl);
+    mu = std::min(mu, ru);
+    if (ml > mu) {
+      continue;
+    }
+    double bxl = sign < 0 ? -mu : ml, bxu = sign < 0 ? -ml : mu;
+    double byl = negY ? -vu : vl, byu = negY ? -vl : vu;
+    tl = bxl;
+    tu = bxu;
+    roundIntBnds_(x, tl, tu);
+    bxl = std::max(bxl, tl);
+    bxu = std::min(bxu, tu);
+    tl = byl;
+    tu = byu;
+    roundIntBnds_(y, tl, tu);
+    byl = std::max(byl, tl);
+    byu = std::min(byu, tu);
+    if (bxl > bxu || byl > byu) {
+      continue;
+    }
+    nxl = std::min(nxl, bxl);
+    nxu = std::max(nxu, bxu);
+    nyl = std::min(nyl, byl);
+    nyu = std::max(nyu, byu);
+  }
+  if (x == y) {
+    nxl = nyl = std::max(nxl, nyl);
+    nxu = nyu = std::min(nxu, nyu);
+  }
+  if (nxl > nxu) {
+    return true;
+  }
+  if (!rel) {
+    return updatePBnds_(x, nxl, nxu, changed) < 0 ||
+           updatePBnds_(y, nyl, nyu, changed) < 0;
+  }
+  if (modProb_) {
+    applyNodeBnds_(x, p_, nxl, nxu, *pmods, changed);
+    applyNodeBnds_(y, p_, nyl, nyu, *pmods, changed);
+  }
+  if (modRel_) {
+    applyNodeBnds_(rx, rel, nxl, nxu, *rmods, changed);
+    applyNodeBnds_(ry, rel, nyl, nyu, *rmods, changed);
+  }
+  return false;
+}
+
+int PowHandler::updatePBnds_(VariablePtr p, double lb, double ub, bool *changed)
+{
+  double rl = lb, ru = ub;
+  roundIntBnds_(p, rl, ru);
+  lb = std::max(p->getLb(), rl);
+  ub = std::min(p->getUb(), ru);
+  if (lb > ub) {
     return -1;
   }
-
-  // Reconcile a small bound conflict accepted by the tolerance above.
-  if (lb > ub) {
-    double mid = 0.5 * (lb + ub);
-    lb = mid;
-    ub = mid;
-  }
-
-  // apply changes
-  if (tightened) {
+  if (lb > p->getLb() || ub < p->getUb()) {
     p->setLb_(lb);
     p->setUb_(ub);
+    *changed = true;
+    ++pStats_.vBnd_;
   }
   return 0;
 }
@@ -818,47 +862,28 @@ SolveStatus PowHandler::presolve(PreModQ *, bool *changed, Solution **)
   return inf ? SolvedInfeasible : Finished;
 }
 
-bool PowHandler::presolveNode(RelaxationPtr,
-                              NodePtr,
-                              SolutionPoolPtr,
-                              ModVector &,
-                              ModVector &)
+bool PowHandler::presolveNode(RelaxationPtr rel, NodePtr, SolutionPoolPtr,
+                              ModVector &p_mods, ModVector &r_mods)
 {
-  return false;
-}
-/**
-   * Root s in (0,1) of
-   *   odd power:  G(s) = k s^(k-1) + (k-1) s^k - 1   (odd x^k, k != 1)
-   *   even power:  H(s) = s^k + k s + k - 1           (|x|^k, 0 < k < 1)
-   *
-   * G: the tangent to x^k at t = -s*a passes through (a, a^k).
-   * H: the tangent to |x|^k at -L meets the other branch at x = s*L.
-   * Both are strictly monotone on (0,1) and change sign, so the root is
-   * unique, and the sign as s -> 0 is known analytically. Bisection on that
-   * bracket never evaluates the end points (where s^(k-1) may blow up).
-   * Called once per constraint, not per node.
-   */
-  double PowHandler::rootInUnit_(double k, bool oddPower)
-  {
-    bool negAtZero = oddPower ? (k > 1.0) : true;
-    double lo = 0.0, hi = 1.0;
-    for (int i = 0; i < 200; ++i) {
-      double mid = 0.5 * (lo + hi);
-      if (mid <= lo || mid >= hi) {
-        break;                       // interval exhausted at double precision
-      }
-      double g = oddPower
-                     ? k * std::pow(mid, k - 1.0) +
-                           (k - 1.0) * std::pow(mid, k) - 1.0
-                     : std::pow(mid, k) + k * mid + k - 1.0;
-      if ((g < 0.0) == negAtZero) {
-        lo = mid;
-      } else {
-        hi = mid;
+  // Cyclic equalities can converge slowly. Each completed pass is valid.
+  for (unsigned pass = 0; pass < 32; ++pass) {
+    bool changed = false;
+    for (PowCons *cd : consd_) {
+      if (propPowBnds_(cd, &changed, rel, &p_mods, &r_mods)) {
+        return true;
       }
     }
-    return 0.5 * (lo + hi);
+    if (!changed) {
+      break;
+    }
   }
+  if (modRel_) {
+    for (PowCons *cd : consd_) {
+      relaxPow_(*cd, rel, false, &r_mods);
+    }
+  }
+  return false;
+}
 
 std::string PowHandler::getName() const
 {

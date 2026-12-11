@@ -52,46 +52,46 @@ namespace Minotaur {
 
    
     // Full relaxation (unused)
-    void relaxInitFull(RelaxationPtr, SolutionPool *, bool *) {}
+    void relaxInitFull(RelaxationPtr, SolutionPool *, bool *) override {}
 
     // Create initial relaxation at root and then updation
-    void relaxInitInc(RelaxationPtr rel, SolutionPool *, bool *is_inf);
+    void relaxInitInc(RelaxationPtr rel, SolutionPool *, bool *is_inf) override;
 
     //Base Class method
     bool isFeasible(ConstSolutionPtr sol, RelaxationPtr relaxation,
-                    bool &should_prune, double &inf_meas);
+                    bool &should_prune, double &inf_meas) override;
 
     // Separation (cuts) — not implemented yet.
     void separate(ConstSolutionPtr sol, NodePtr node, RelaxationPtr rel,
                   CutManager *cutman, SolutionPoolPtr s_pool,
                   ModVector &p_mods, ModVector &r_mods, bool *sol_found,
-                  SeparationStatus *status);
+                  SeparationStatus *status)override;
 
     // Full relaxation at a node (unused for ExpHandler)
-    void relaxNodeFull(NodePtr, RelaxationPtr, bool *) {}
+    void relaxNodeFull(NodePtr, RelaxationPtr, bool *)override {}
 
     // Incremental relaxation at a node.
-    void relaxNodeInc(NodePtr node, RelaxationPtr rel, bool *isInfeasible);
+    void relaxNodeInc(NodePtr node, RelaxationPtr rel, bool *isInfeasible) override;
 
     // Branching candidates.
     void getBranchingCandidates(RelaxationPtr rel, const DoubleVector &x,
                                 ModVector &mods, BrVarCandSet &cands,
-                                BrCandVector &gencands, bool &is_inf);
+                                BrCandVector &gencands, bool &is_inf) override;
 
     // Branch modification for a variable.
     ModificationPtr getBrMod(BrCandPtr cand, DoubleVector &x,
-                             RelaxationPtr rel, BranchDirection dir);
+                             RelaxationPtr rel, BranchDirection dir) override;
 
     // Generate branches.
     Branches getBranches(BrCandPtr cand, DoubleVector &x, RelaxationPtr rel,
-                         SolutionPoolPtr s_pool);
+                         SolutionPoolPtr s_pool) override;
 
     // Top-level presolve.
-    SolveStatus presolve(PreModQ *pre_mods, bool *changed, Solution **sol);
+    SolveStatus presolve(PreModQ *pre_mods, bool *changed, Solution **sol) override;
 
     // Node-level presolve.
     bool presolveNode(RelaxationPtr p, NodePtr node, SolutionPoolPtr s_pool,
-                      ModVector &p_mods, ModVector &r_mods);
+                      ModVector &p_mods, ModVector &r_mods) override;
 
     // Name of the handler.
     std::string getName() const override;
@@ -114,8 +114,6 @@ namespace Minotaur {
       char sense;                ///< 'L','G','E'
       ConstraintPtr secCon;      ///< Secant constraint
       ConstraintVector linCons;  ///< Linearization constraints
-      double lastLb;           ///< To add secant only when variable bound changes
-      double lastUb;
       double lastCutX;         ///< x of the last separation tangent
 
       ExpCons(ConstraintPtr newcon, ConstVariablePtr ivar,
@@ -128,8 +126,6 @@ namespace Minotaur {
           sense(s),
           secCon(0),
           linCons(),
-          lastLb(NAN),
-          lastUb(NAN),
           lastCutX(NAN)
       {
       }
@@ -242,7 +238,7 @@ namespace Minotaur {
     * \Add or update the secant inequality for y = e^x
     * \Used in both initRelaxFor() and updateRelaxFor()
     */
-    void addSecant_(ExpCons &cd, RelaxationPtr rel);
+    ModificationPtr addSecant_(ExpCons &cd, RelaxationPtr rel);
 
 
 /**
@@ -273,14 +269,24 @@ namespace Minotaur {
     bool isFeasible_(ConstSolutionPtr sol, RelaxationPtr relaxation,
                     bool &should_prune, double &inf_meas);
 
-
-
-
     /**
      * \Initialize relaxation components for a single exp constraint.
      * \Called when relaxation is constructed at a node.
      */
-    void relaxExp_(ExpCons &cd, RelaxationPtr rel, bool init);
+    ModificationPtr relaxExp_(ExpCons &cd, RelaxationPtr rel, bool init);
+
+    // y = exp(x) ('E'), y >= exp(x) ('G'), y <= exp(x) ('L').
+    // Tightens xl, xu, yl, yu. Returns true if infeasible.
+    bool expBounds_(char sense, VariablePtr ov,
+                  double &xl, double &xu, double &yl, double &yu);
+
+    // Round lb, ub inward if v is integer-typed (within eTol_).
+    void roundIntBnds_(VariablePtr v, double &lb, double &ub);
+
+    // Apply [lb, ub] to v in problem/relaxation p as VarBoundMods.
+    void applyNodeBnds_(VariablePtr v, ProblemPtr p, double lb, double ub,
+                      ModVector &mods, bool *changed);
+
 
 
     // For a given y = e^x constraint,
@@ -306,6 +312,11 @@ namespace Minotaur {
                      bool *changed);
 
  
+
+    // Apply and record node-local bound updates for the enabled models.
+    int tightenNode_(VariablePtr v, double lb, double ub, RelaxationPtr rel,
+                     bool *changed, ModVector &p_mods,
+                     ModVector &r_mods);
 
     bool varBndsFromCons_(bool *changed);
 

@@ -83,8 +83,6 @@ namespace Minotaur {
       char sense;                ///< only 'E' is used
       ConstraintPtr secCon;      ///< Upper-side row (chord), rewritten at nodes
       // ConstraintVector linCons;  // not needed: y >= +-x are global, never modified
-      double lastLb;             ///< bounds of x the secant was last built with
-      double lastUb;
 
       AbsCons(ConstraintPtr newcon, ConstVariablePtr ivar,
               ConstVariablePtr ovar, char s)
@@ -94,9 +92,7 @@ namespace Minotaur {
           riv(0),
           rov(0),
           sense(s),
-          secCon(0),
-          lastLb(NAN),
-          lastUb(NAN)
+          secCon(0)
       {
       }
     };
@@ -104,6 +100,12 @@ namespace Minotaur {
     typedef AbsCons *AbsConsPtr;
     typedef std::vector<AbsConsPtr> AbsConsVec;
     typedef AbsConsVec::iterator AbsConsIter;
+
+    // Closed interval [lb, ub] used in bound propagation
+    struct Interval
+    {
+      double lb, ub;
+    };
 
     // All abs constraints data
     AbsConsVec consd_;
@@ -161,7 +163,6 @@ namespace Minotaur {
     // double rTol_;  // not used
 
     double eTol_;   ///< violation tolerance (feasibility, branching)
-    double vTol_;   ///< lb and ub closer than this are treated as equal
     ProblemPtr p_;
     LoggerPtr log_;
     const Timer *timer_;   ///< shared timer from Environment
@@ -172,26 +173,37 @@ namespace Minotaur {
      * constraint: secant row at every call, y >= +-x rows once at the root.
      * After branching at x = 0 the relaxation is exact.
      */
-    void relaxAbs_(AbsCons &cd, RelaxationPtr rel, bool init);
+    ModificationPtr relaxAbs_(AbsCons &cd, RelaxationPtr rel, bool init);
 
     // y >= x and y >= -x: global and exact, added once at the root
     void addLin_(AbsCons &cd, RelaxationPtr rel);
 
     // Row y - m*x <= c valid on the current bounds of x. Created at the root,
     // overwritten at later nodes; a free row if no valid upper side exists.
-    void addSecant_(AbsCons &cd, RelaxationPtr rel);
+    ModificationPtr addSecant_(AbsCons &cd, RelaxationPtr rel);
 
     // Violation of y = |x|; 0 if x is on one side of 0 (relaxation exact)
     double getViol_(const AbsCons &cd, const DoubleVector &x) const;
 
     // Bounds on y from bounds on x and vice versa. Returns true if infeasible.
-    bool propAbsBnds_(AbsConsPtr cd, bool *changed);
-
-    int updatePBnds_(VariablePtr p, double newlb, double newub,
-                     bool *changed);
+    bool propAbsBnds_(AbsConsPtr cd, bool *changed, RelaxationPtr rel = nullptr,
+                      ModVector *pm = nullptr, ModVector *rm = nullptr);
 
     // Propagate over all constraints. Returns true if infeasible.
     bool varBndsFromCons_(bool *changed);
+
+    // Current bounds of a variable
+    static Interval bounds_(VariablePtr v);
+
+    // Intersection of two intervals (empty if lb > ub)
+    static Interval intersect_(Interval a, Interval b);
+
+    // True if v is integer, binary or implied integer/binary
+    static bool integral_(VariablePtr v);
+
+    // Tighten bounds of v to the interval a; record and apply the mods
+    static void applyBnds_(VariablePtr v, ProblemPtr p, Interval a,
+                           ModVector &mods, bool *changed);
 
     // separation: addTangent_ / addCut_ / getBrPoint_ not required
     // (relaxation is exact after branching at x = 0)

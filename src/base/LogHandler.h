@@ -114,8 +114,6 @@ namespace Minotaur {
       char sense;                ///< only 'E' is used
       ConstraintPtr secCon;      ///< Secant constraint
       // ConstraintVector linCons;  // not needed: tangents are never modified
-      double lastLb;             ///< bounds of x the secant was last built with
-      double lastUb;
       LogCons(ConstraintPtr newcon, ConstVariablePtr ivar,
               ConstVariablePtr ovar, char s)
         : con(newcon),
@@ -124,10 +122,7 @@ namespace Minotaur {
           riv(0),
           rov(0),
           sense(s),
-          secCon(0),
-          // linCons(),
-          lastLb(NAN),
-          lastUb(NAN)
+          secCon(0)
       {
       }
     };
@@ -155,33 +150,24 @@ namespace Minotaur {
       UInt iters;
       double time;
       UInt vBnd;
+      UInt nodeBnd;     ///< bound changes made by presolveNode()
+      double nodeTime;  ///< time in presolveNode()
+
 
       LogPresolveStats()
         : iters(0),
           time(0.0),
-          vBnd(0)
+          vBnd(0),
+          nodeBnd(0),
+          nodeTime(0.0)
       {
       }
     };
 
-    struct BoundTighteningStats
-    {
-      int dlb;   ///> constraints where LBd_ replaced the lb of x
-      int dub;   ///> constraints where UBd_ replaced the ub of x
-      // int niters;     // not used
-      // int nLP;        // not used
-      // double timeLP;  // not used
-    };
-
-    BoundTighteningStats bStats_;
     LogPresolveStats pStats_;
     SepaStats sStats_;
 
-    // Domain guards: x is assumed to lie in [LBd_, UBd_]
-    double LBd_;
-    double UBd_;
-
-    double bTol_;              // Tolerance for bound update (secant and presolve bound update)
+    double bTol_;              // Tolerance for bound conflicts and integer rounding
     // EnvPtr env_;               // not used
     // ProblemPtr orig_;          // not used
     // ConstraintVector optCuts_; // not used
@@ -193,9 +179,6 @@ namespace Minotaur {
 
     // Tolerances for log constraints (feasibility, branching)
     double fTol_;
-
-    // Tolerance for when lower and upper bounds are considered equal
-    double vTol_;
 
     // Problem pointer to the transformed problem
     ProblemPtr p_;
@@ -214,10 +197,6 @@ namespace Minotaur {
     void addCut_(VariablePtr x, VariablePtr y, double xval, double yval,
                  RelaxationPtr rel, bool &ifcuts);
 
-     // Add default bounds LBd_/UBd_ for x in y=log(x) where the lb/ub is not
-    // given. Called from varBndsFromCons_(). Returns true if infeasible.
-    bool addDefaultLogBounds_(LogConsPtr lcd, bool *changed);
- 
     /**
      * Add a linearization (tangent) for y = log(x) at x0
      */
@@ -228,11 +207,11 @@ namespace Minotaur {
 
     /**
      * Add or update the secant inequality for y = log(x).
-     * Called from relaxLog_(): created at the root, rewritten at later nodes.
+     * Creates the root row or returns an applied, reversible node update.
      * Row: y >= m*x + b with m = (log(u)-log(l))/(u-l), b = log(l) - m*l,
      * where l and u are lower and upper bound of x.
      */
-    void addSecant_(LogCons &cd, RelaxationPtr rel);
+    ModificationPtr addSecant_(LogCons &cd, RelaxationPtr rel);
 
     // generating secant is done in addSecant_()
     // LinearFunctionPtr getLogSec_(VariablePtr x, VariablePtr y, double lb,
@@ -241,27 +220,35 @@ namespace Minotaur {
     // returns the violation for function y=log(x) and takes input solution vector
     double getViol_(const LogCons &cd, const DoubleVector &x) const;
 
-    // Branching point: LP value pushed 10% inside the (clamped) bounds
+    // Branching point: LP value pushed 10% inside the bounds
     double getBrPoint_(VariablePtr v, double xval) const;
 
     // Check feasibility.
     bool isFeasible_(ConstSolutionPtr sol, RelaxationPtr relaxation,
                      bool &should_prune, double &inf_meas);
 
-    /**
-     * Build (init = true) or update (init = false) the relaxation of a
-     * single log constraint. Called from relaxInitInc() and relaxNodeInc().
-     */
-    void relaxLog_(LogCons &cd, RelaxationPtr rel, bool init);
-
     // For a given y = log(x) constraint,
     // derive bounds on y from bounds on x. Also derive bounds on x from bounds
     // on y.
     bool propLogBnds_(LogConsPtr lcd, bool *changed);
 
-    // updateRelax_ is replaced by relaxLog_()
-    // void updateRelax_(LogCons &cd, RelaxationPtr rel, DoubleVector &tmpX,
-    //                   DoubleVector &grad, ModVector &mods);
+    // Node version of propLogBnds_: works on the relaxation variables
+    // riv/rov. Returns true if infeasible.
+    bool propLogNodeBnds_(LogCons &cd, RelaxationPtr rel, ModVector &p_mods,
+                          ModVector &r_mods, bool *changed);
+  
+    // Integer rounding of candidate bounds (shared by updatePBnds_ and
+    // tightenNode_)
+    void snapIntBnds_(ConstVariablePtr p, double &newlb, double &newub) const;
+
+    void applyBnds_(VariablePtr v, ProblemPtr problem, double lb, double ub,
+                    ModVector &mods, bool *changed);
+
+    // Node version of updatePBnds_: tighten relaxation variable rv to
+    // [newlb, newub], applying and recording the mods. -1 if infeasible.
+    int tightenNode_(VariablePtr rv, double newlb, double newub,
+                     RelaxationPtr rel, ModVector &p_mods, ModVector &r_mods,
+                     bool *changed);
 
     /// Update problem bounds
     int updatePBnds_(VariablePtr p, double newlb, double newub,

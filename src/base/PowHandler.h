@@ -123,8 +123,6 @@ namespace Minotaur {
       bool globTan_;              ///< f is convex (or concave) on its whole domain
       double ratio_;              ///< root in (0,1) used by the envelope lines
       ConstraintPtr rows_[nRows_]; ///< relaxation rows, 0 if not created
-      double lastLb_;             ///< bounds of x the rows were last built with
-      double lastUb_;
       PowCons(ConstraintPtr newcon, ConstVariablePtr ivar,
               ConstVariablePtr ovar, double degree)
         : con_(newcon),
@@ -135,9 +133,7 @@ namespace Minotaur {
           k_(degree),
           type_(RootPower),
           globTan_(false),
-          ratio_(0.0),
-          lastLb_(NAN),
-          lastUb_(NAN)
+          ratio_(0.0)
       {
         for (size_t i = 0; i < nRows_; ++i) {
           rows_[i] = 0;
@@ -191,7 +187,7 @@ namespace Minotaur {
     double LBd_;
     double UBd_;
 
-    double bTol_;   // bound update tolerance (also: rows kept if bounds tighten by <= bTol_)
+    double bTol_;   // integer-bound snapping tolerance
     double aTol_;   // separation tolerance
     double fTol_;   // feasibility / branching tolerance
     double zTol_;   // x = 0 guard: |x| >= zTol_ for k < 0, slope guard for 0 < k < 1
@@ -219,27 +215,27 @@ namespace Minotaur {
      * a usable number.
      */
     bool setRow_(PowCons &cd, RelaxationPtr rel, int slot, double m, double c,
-                 RowSide side);
+                 RowSide side, ModVector *mods = nullptr);
 
     /**
      * Build (init = true) or update (init = false) the relaxation of a
      * single power constraint. Called from relaxInitInc() and relaxNodeInc().
      */
-    void relaxPow_(PowCons &cd, RelaxationPtr rel, bool init);
+    void relaxPow_(PowCons &cd, RelaxationPtr rel, bool init, ModVector *mods = nullptr);
 
     // chord of f on [l,u] (slot 0): over-estimator if convex, else under
     void addSecant_(PowCons &cd, RelaxationPtr rel, double l, double u,
-                    bool convex);
+                    bool convex, ModVector *mods = nullptr);
 
     // three tangents (slots 1-3) at the end points and at the point where
     // the end tangents meet
     void addLin_(PowCons &cd, RelaxationPtr rel, double l, double u,
-                 bool convex);
+                 bool convex, ModVector *mods = nullptr);
 
     // box contains 0 and f changes curvature there (odd, even k<1): the
     // convex/concave envelope is built from chords through (0,0) or from
     // chords tangent to the curve
-    void addMixed_(PowCons &cd, RelaxationPtr rel, double l, double u);
+    void addMixed_(PowCons &cd, RelaxationPtr rel, double l, double u, ModVector *mods = nullptr);
 
     // separating: tangent at the LP point, only if globTan_
     void addCut_(PowCons &cd, double xval, double yval, RelaxationPtr rel,
@@ -252,7 +248,8 @@ namespace Minotaur {
     void getBrBnds_(VariablePtr v, double xval, double &dn, double &up) const;
 
     // derive bounds on y from bounds on x and on x from bounds on y
-    bool propPowBnds_(PowConsPtr cd, bool *changed);
+    bool propPowBnds_(PowConsPtr cd, bool *changed, RelaxationPtr rel = nullptr,
+                      ModVector *pmods = nullptr, ModVector *rmods = nullptr);
 
     /// Update problem bounds
     int updatePBnds_(VariablePtr p, double newlb, double newub,
@@ -265,22 +262,19 @@ namespace Minotaur {
     // Propagate over all constraints. Returns true if infeasible.
     bool varBndsFromCons_(bool *changed);
 
+    // Root in (0,1) of the envelope equation of an odd / even power.
+    double rootInUnit_(double k, bool oddPower) const;
 
-    /**
-   * Root s in (0,1) of
-   *   odd power:  G(s) = k s^(k-1) + (k-1) s^k - 1   (odd x^k, k != 1)
-   *   even power:  H(s) = s^k + k s + k - 1           (|x|^k, 0 < k < 1)
-   *
-   * G: the tangent to x^k at t = -s*a passes through (a, a^k).
-   * H: the tangent to |x|^k at -L meets the other branch at x = s*L.
-   * Both are strictly monotone on (0,1) and change sign, so the root is
-   * unique, and the sign as s -> 0 is known analytically. Bisection on that
-   * bracket never evaluates the end points (where s^(k-1) may blow up).
-   * Called once per constraint, not per node.
-   */
+    // Outward-rounded image [rlb, rub] of [lb, ub] (magnitudes) under t -> t^k.
+    void powRange_(double lb, double ub, long double k, double &rlb,
+                   double &rub) const;
 
-    double rootInUnit_(double k, bool oddPower);
+    // Round [lb, ub] inward if v is integer-typed (within bTol_).
+    void roundIntBnds_(VariablePtr v, double &lb, double &ub) const;
 
+    // Apply [lb, ub] to v in problem/relaxation p as VarBoundMods.
+    void applyNodeBnds_(VariablePtr v, ProblemPtr p, double lb, double ub,
+                        ModVector &mods, bool *changed);
   };
 
 }  // namespace Minotaur

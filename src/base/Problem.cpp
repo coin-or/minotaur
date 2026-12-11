@@ -1161,7 +1161,9 @@ ProblemPtr Problem::shuffle(bool varshuff, bool conshuff, EnvPtr env)
 
   if (varshuff == 1) {
     shuf_vars = vars_;
-    std::random_shuffle(shuf_vars.begin(), shuf_vars.end());
+    for (std::size_t k = 1; k < shuf_vars.size(); ++k) {
+    std::swap(shuf_vars[k], shuf_vars[std::rand() % (k + 1)]);
+    }
     std::vector<UInt> variableindex;
     for (VariableConstIterator it = shuf_vars.begin(); it != shuf_vars.end();
          ++it) {
@@ -1196,7 +1198,9 @@ ProblemPtr Problem::shuffle(bool varshuff, bool conshuff, EnvPtr env)
     if (conshuff == 1) {
       i = 0;
       ConstraintVector cons2 = cons_;
-      std::random_shuffle(cons2.begin(), cons2.end());
+      for (std::size_t k = 1; k < cons2.size(); ++k) {
+        std::swap(cons2[k], cons2[std::rand() % (k + 1)]);
+      } 
       for (ConstraintConstIterator it = cons2.begin(); it != cons2.end();
            ++it) {
         cc = *it;
@@ -1255,7 +1259,9 @@ ProblemPtr Problem::shuffle(bool varshuff, bool conshuff, EnvPtr env)
     if (conshuff == 1) {
       i = 0;
       ConstraintVector cons2 = cons_;
-      std::random_shuffle(cons2.begin(), cons2.end());
+      for (std::size_t k = 1; k < cons2.size(); ++k) {
+      std::swap(cons2[k], cons2[std::rand() % (k + 1)]);
+      }
       for (ConstraintConstIterator it = cons2.begin(); it != cons2.end();
            ++it) {
         cc = *it;

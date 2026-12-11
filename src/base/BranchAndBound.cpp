@@ -478,8 +478,7 @@ void BranchAndBound::solve()
 
     showStatus_(should_dive, false);
 
-    if (tm_->getActiveNodes() >= dfs_thresh  && tm_->getSearchType() != DepthFirst ) {
-      // If we have too many active nodes, switch to depth first search.
+if (tm_->getActiveNodes() >= static_cast<UInt>(dfs_thresh) && tm_->getSearchType() != DepthFirst ) {      // If we have too many active nodes, switch to depth first search.
       logger_->msgStream(LogDebug) << me_ << "switching tree_search to DFS as active nodes = "
                                   << tm_->getActiveNodes()  //<< " exceeds threshold "<< dfs_thresh
                                   << std::endl;

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <iostream>
 #include <map>
+#include "LinConMod.h"
 #include "MinotaurConfig.h"
 #include "Branch.h"
 #include "BrVarCand.h"
@@ -37,11 +38,8 @@ using namespace Minotaur;
 
 const std::string LogHandler::me_ = "LogHandler: ";
 LogHandler::LogHandler(EnvPtr env, ProblemPtr problem)
-  : bStats_(),
-    pStats_(),
+  : pStats_(),
     sStats_(),
-    LBd_(1e-6),
-    UBd_(1e50),
     bTol_(1e-4),
     // env_(env),
     // orig_(problem),
@@ -49,7 +47,6 @@ LogHandler::LogHandler(EnvPtr env, ProblemPtr problem)
     aTol_(1e-6),
     //rTol_(1e-6),
     fTol_(1e-5),
-    vTol_(1e-6),
     p_(problem),
     log_(env->getLogger()),
     timer_(env->getTimer()),
@@ -57,6 +54,7 @@ LogHandler::LogHandler(EnvPtr env, ProblemPtr problem)
     // tmpX_(),
     // grad_()
 {
+  setModFlags(true, true);
   // tmpX_.assign(problem->getNumVars(), 0.0);
   // grad_.assign(problem->getNumVars(), 0.0);
 }
@@ -68,30 +66,22 @@ LogHandler::~LogHandler()
   }
 }
 
-void LogHandler::relaxLog_(LogCons &cd, RelaxationPtr rel, bool init)
-{
-  if (init) {
-    cd.riv = rel->getVariable(cd.iv->getIndex());
-    cd.rov = rel->getVariable(cd.ov->getIndex());
-    cd.lastLb = cd.lastUb = NAN;
-   }
-
-    // secant: created at the root (init), overwritten at every later node
-  addSecant_(cd, rel);
-
-  // tangents are added once at the root and then later using separation
-  if (init) {
-    addLin_(cd, rel);
-  }
-}
-
 void LogHandler::relaxInitInc(RelaxationPtr rel,
                               SolutionPool *,
                               bool *is_inf)
 {
   double stime = timer_->query();
   for (LogConsIter it = consd_.begin(); it != consd_.end(); ++it) {
-    relaxLog_(**it, rel, true);
+    LogCons &cd = **it;
+    cd.riv = rel->getVariable(cd.iv->getIndex());
+    cd.rov = rel->getVariable(cd.ov->getIndex());
+    cd.secCon = 0;
+    if (cd.riv->getUb() <= 0.0) {
+      *is_inf = true;
+      return;
+    }
+    addSecant_(cd, rel);
+    addLin_(cd, rel);
   }
   *is_inf = false;
   relTime_ += timer_->query() - stime;
@@ -108,7 +98,16 @@ void LogHandler::relaxNodeInc(NodePtr node,
 #endif
 
   for (LogConsIter it = consd_.begin(); it != consd_.end(); ++it) {
-    relaxLog_(**it, rel, false);
+    if ((*it)->riv->getUb() <= 0.0) {
+      *is_infeasible = true;
+      return;
+    }
+    if (modRel_) {
+      ModificationPtr mod = addSecant_(**it, rel);
+      if (mod) {
+        node->addRMod(mod);
+      }
+    }
   }
 
   *is_infeasible = false;
@@ -119,14 +118,7 @@ double LogHandler::getViol_(const LogCons &cd, const DoubleVector &x) const
 {
   double xval = x[cd.riv->getIndex()];
   double fhat = x[cd.rov->getIndex()];
-  double xlb = cd.riv->getLb();
-  double xub = cd.riv->getUb();
-  // x (nearly) fixed inside the domain: relaxation is exact
-  if (xlb > 0.0 && std::log(xub / xlb) < vTol_) {
-    return 0.0;
-  }
-  // outside default domain
-  if (xval < LBd_) {
+  if (!(xval > 0.0) || !std::isfinite(xval) || !std::isfinite(fhat)) {
     return 1e9;
   }
 
@@ -143,36 +135,40 @@ double LogHandler::getViol_(const LogCons &cd, const DoubleVector &x) const
 ConstraintPtr LogHandler::addTangent_(VariablePtr x, VariablePtr y, double x0,
                                       RelaxationPtr rel)
 {
-  LinearFunctionPtr lf = (LinearFunctionPtr) new LinearFunction();
-  lf->addTerm(y, 1.0);
-  lf->addTerm(x, -1.0 / x0);
+  if (!(x0 > 0.0) || !std::isfinite(x0)) {
+    return 0;
+  }
+  // Scale large-x tangents so LinearFunction retains their x coefficient.
+  const double scale = x0 > 1e8 ? x0 / 1024.0 : 1.0;
+  if (!std::isfinite(scale / x0)) {
+    return 0;
+  }
+  LinearFunctionPtr lf = new LinearFunction();
+  lf->addTerm(y, scale);
+  lf->addTerm(x, -scale / x0);
   FunctionPtr f = (FunctionPtr) new Function(lf);
 #if SPEW
   log_->msgStream(LogDebug1) << me_ << "tangent for " << y->getName()
                              << " = log(" << x->getName() << ") at " << x0
                              << std::endl;
 #endif
-  return rel->newConstraint(f, -INFINITY, std::log(x0) - 1.0);
+  return rel->newConstraint(f, -INFINITY, scale * (std::log(x0) - 1.0));
 }
 
 void LogHandler::addLin_(LogCons &cd, RelaxationPtr rel)
 {
   double a = cd.riv->getLb();
   double b = cd.riv->getUb();
-  double pts[3] = {a, b, 0.5 * (a + b)};
-  int n = 1;                       // fixed variable
-
-  if (b - a > 1e-5) {
-    // third point: intersection of the tangents at a and b, kept 5% inside
-    double xi  = a * b * std::log1p((b - a) / a) / (b - a);
-    double gap = 0.05 * (b - a);
-    pts[2] = std::min(std::max(xi, a + gap), b - gap);
-    n = 3;
-  }
-
-  for (int i = 0; i < n; ++i) {
-    // cd.linCons.push_back(addTangent_(cd.riv, cd.rov, pts[i], rel));
-    addTangent_(cd.riv, cd.rov, pts[i], rel);
+  addTangent_(cd.riv, cd.rov, a, rel);
+  if (b != a) {
+    addTangent_(cd.riv, cd.rov, b, rel);
+    double point = 1.0;
+    if (a > 0.0 && std::isfinite(b)) {
+      const double width = b - a;
+      const double xi = (a / width) * (std::log(b) - std::log(a)) * b;
+      point = std::min(std::max(xi, a + 0.05 * width), b - 0.05 * width);
+    }
+    addTangent_(cd.riv, cd.rov, point, rel);
   }
 }
 
@@ -181,7 +177,7 @@ void LogHandler::addCut_(VariablePtr x, VariablePtr y, double xval,
 {
   ifcuts = (yval - std::log(xval) > aTol_);
   if (ifcuts) {
-    addTangent_(x, y, xval, rel);
+    ifcuts = (addTangent_(x, y, xval, rel) != 0);
 #if SPEW
     log_->msgStream(LogDebug1) << me_ << "Separation cut added for violation "
                                << yval - std::log(xval) << " (Threshold was "
@@ -191,47 +187,33 @@ void LogHandler::addCut_(VariablePtr x, VariablePtr y, double xval,
 }
 
 
-void LogHandler::addSecant_(LogCons &cd, RelaxationPtr rel)
+ModificationPtr LogHandler::addSecant_(LogCons &cd, RelaxationPtr rel)
 {
-  double rlb = cd.riv->getLb(), rub = cd.riv->getUb();
-  // skip only if each bound is unchanged, or tightened by at most bTol_
-  if (cd.secCon &&
-      (rlb == cd.lastLb || (rlb > cd.lastLb && rlb - cd.lastLb <= bTol_)) &&
-      (rub == cd.lastUb || (rub < cd.lastUb && cd.lastUb - rub <= bTol_))) {
-    return;
-  }
-  cd.lastLb = rlb;
-  cd.lastUb = rub;
- 
-  // addDefaultLogBounds_ guarantees LBd_ <= rlb and rub <= UBd_
-  assert(rlb > 0.0);
-  double fxlb = std::log(rlb);
- 
-  // slope 0 ( y >= log(rlb)) 
-  double m = 0.0;
-  if (rub < UBd_ && std::log(rub / rlb) > vTol_) {
-    m = (std::log(rub) - fxlb) / (rub - rlb);
-  }
- 
-  LinearFunctionPtr lf = (LinearFunctionPtr) new LinearFunction();
+  const double l = cd.riv->getLb();
+  const double u = cd.riv->getUb();
+  double rhs = l > 0.0 ? std::log(l) : -INFINITY;
+  LinearFunctionPtr lf = new LinearFunction();
   lf->addTerm(cd.rov, 1.0);
-  if (m != 0.0) {
-    lf->addTerm(cd.riv, -m);
+  if (l > 0.0 && u > l && std::isfinite(u)) {
+    const double slope = (std::log(u) - rhs) / (u - l);
+    if (std::isfinite(slope)) {
+      lf->addTerm(cd.riv, -slope);
+      rhs += lf->getWeight(cd.riv) * l;
+    }
   }
-  double lb = fxlb - m * rlb;
- 
-  if (cd.secCon) {
-    rel->changeConstraint(cd.secCon, lf, lb, INFINITY);
-  } else {
-    cd.secCon = rel->newConstraint((FunctionPtr) new Function(lf), lb, INFINITY);
+  if (!cd.secCon) {
+    cd.secCon = rel->newConstraint(new Function(lf), rhs, INFINITY);
+    return 0;
   }
-#if SPEW
-  log_->msgStream(LogDebug1) << me_ << "secant for " << cd.rov->getName()
-                             << " = log(" << cd.riv->getName() << ") on ["
-                             << rlb << ", " << rub << "]: ";
-  cd.secCon->write(log_->msgStream(LogDebug1));
-  log_->msgStream(LogDebug1) << std::endl;
-#endif
+  // Compare with the live row: backtracking can restore an earlier secant.
+  if (rhs == cd.secCon->getLb() &&
+      lf->getWeight(cd.riv) == cd.secCon->getLinearFunction()->getWeight(cd.riv)) {
+    delete lf;
+    return 0;
+  }
+  ModificationPtr mod = new LinConMod(cd.secCon, lf, rhs, INFINITY);
+  mod->applyToProblem(rel);
+  return mod;
 }
 
 void LogHandler::addConstraint(ConstraintPtr newcon,
@@ -252,11 +234,12 @@ bool LogHandler::isFeasible(ConstSolutionPtr sol, RelaxationPtr rel,
 }
 
 
-bool LogHandler::isFeasible_(ConstSolutionPtr sol, RelaxationPtr, bool &,
+bool LogHandler::isFeasible_(ConstSolutionPtr sol, RelaxationPtr rel, bool &should_prune,
                              double &inf_meas)
 {
   const double *primal = sol->getPrimal();
-  DoubleVector x(primal, primal + p_->getNumVars());
+  DoubleVector x(primal, primal + rel->getNumVars());
+  should_prune = false;
   bool isfeas = true;
   inf_meas = 0.0;
 
@@ -277,13 +260,14 @@ bool LogHandler::isFeasible_(ConstSolutionPtr sol, RelaxationPtr, bool &,
 
 void LogHandler::separate(ConstSolutionPtr sol, NodePtr, RelaxationPtr rel,
                           CutManager *, SolutionPoolPtr, ModVector &,
-                          ModVector &, bool *sol_found, SeparationStatus *)
+                          ModVector &, bool *sol_found, SeparationStatus *status)
 {
   double xval, yval;
   double stime = timer_->query();
   const double *x = sol->getPrimal();
   ++sStats_.iters;
   *sol_found = false;
+  *status = SepaContinue;
   
   for (LogConsIter it = consd_.begin(); it != consd_.end(); ++it) {
     LogCons *cd = *it;
@@ -291,11 +275,12 @@ void LogHandler::separate(ConstSolutionPtr sol, NodePtr, RelaxationPtr rel,
     yval = x[cd->rov->getIndex()];
     bool added = false;
 
-    if (xval <= LBd_) {
+    if (!(xval > 0.0)) {
       continue;
     }
     addCut_(cd->riv, cd->rov, xval, yval, rel, added);
     if (added) {
+      *status = SepaResolve;
       ++sStats_.tangentcuts;
     }
   }
@@ -349,6 +334,12 @@ double LogHandler::getBrPoint_(VariablePtr v, double xval) const
   double minFromBds = 0.1;
   double lb  = v->getLb();
   double ub  = v->getUb();
+  if (!std::isfinite(lb)) {
+    lb = std::min(0.0, xval - std::max(1.0, std::fabs(xval)));
+  }
+  if (!std::isfinite(ub)) {
+    ub = std::max(1.0, xval + std::max(1.0, std::fabs(xval)));
+  }
   double len = ub - lb;
   double value = xval;
 
@@ -358,7 +349,7 @@ double LogHandler::getBrPoint_(VariablePtr v, double xval) const
     value = ub - minFromBds * len;
   }
   if (!(value > v->getLb() + 1e-8 && value < v->getUb() - 1e-8)) {
-    std::cerr <<me_<< "Warning!  Branching on variable with bounds/value: ["
+    log_->msgStream(LogDebug1) <<me_<< "Warning!  Branching on variable with bounds/value: ["
               << v->getLb() << " , " << value << "  " << v->getUb() << " ]"
               << std::endl;
   }
@@ -429,147 +420,83 @@ Branches LogHandler::getBranches(BrCandPtr cand,
   return branches;
 }
 
-bool LogHandler::propLogBnds_(LogConsPtr cdata, bool *changed)
+namespace {
+bool integerVar(ConstVariablePtr v)
 {
-  VariablePtr x = (VariablePtr) cdata->iv;   // input variable x
-  VariablePtr y = (VariablePtr) cdata->ov;   // output variable y = log(x)
-  double xlb = x->getLb();
-  double xub = x->getUb();
-  double new_ylb, new_yub, new_xlb, new_xub;
-
-  // Infeasibility check: log(x) is undefined for x <= 0
-  if (xub <= 0.0) {
-    return true;
-  }
-
-  // x -> y
-  if (xlb > 0.0) {
-    new_ylb = std::log(xlb);
-  } else {
-    // x may approach 0: y is bounded below only through the domain guard
-    new_ylb = std::log(LBd_);
-  }
-  new_yub = (xub < INFINITY) ? std::log(xub) : INFINITY;
-
-  if (updatePBnds_(y, new_ylb, new_yub, changed) < 0) {
-    return true;
-  }
-
-  // y -> x: the inverse of y = log(x) is x = e^y, which maps (-inf, inf)
-  // to (0, inf). y bounds are re-read: they may just have been tightened.
-  double ylb = y->getLb();
-  double yub = y->getUb();
-
-  new_xlb = (ylb > LBd_) ? std::exp(ylb) : 0.0;     // e^(-inf) -> 0
-  new_xub = (yub < UBd_) ? std::exp(yub) : INFINITY; // overflow protection
-
-  return updatePBnds_(x, new_xlb, new_xub, changed) < 0;
+  return v->getType() == Binary || v->getType() == ImplBin ||
+         v->getType() == Integer || v->getType() == ImplInt;
 }
 
-int LogHandler::updatePBnds_(VariablePtr p,
-                             double newlb,
-                             double newub,
-                             bool *changed)
+double logLower(double x)
 {
-  double lb = p->getLb();
-  double ub = p->getUb();
+  return x > 0.0 ? std::nextafter(std::log(x), -INFINITY) : -INFINITY;
+}
 
-#if SPEW
-  if (newlb > lb + bTol_ || newub < ub - bTol_) {
-    log_->msgStream(LogDebug2) << me_ << "Tightening bounds for: "
-                               << p->getName() << " (Index: " << p->getIndex()
-                               << ")" << std::endl;
+double logUpper(double x)
+{
+  return std::nextafter(std::log(x), INFINITY);
+}
+
+double expLower(double y, ConstVariablePtr x)
+{
+  double l = std::nextafter(std::exp(y), -INFINITY);
+  return std::max(integerVar(x) ? 1.0 : 0.0, l);
+}
+
+double expUpper(double y)
+{
+  return std::nextafter(std::exp(y), INFINITY);
+}
+}
+
+bool LogHandler::propLogBnds_(LogConsPtr cd, bool *changed)
+{
+  VariablePtr x = const_cast<VariablePtr>(cd->iv);
+  VariablePtr y = const_cast<VariablePtr>(cd->ov);
+  if (x->getUb() <= 0.0 ||
+      updatePBnds_(y, logLower(x->getLb()), logUpper(x->getUb()), changed) < 0) {
+    return true;
   }
-#endif
+  return updatePBnds_(x, expLower(y->getLb(), x), expUpper(y->getUb()),
+                      changed) < 0;
+}
 
-  if (p->getType() == Binary || p->getType() == ImplBin ||
-      p->getType() == Integer || p->getType() == ImplInt) {
-    // snap values within 1e-4 of a whole number
-    if (std::fabs(newlb - std::round(newlb)) < bTol_) {
-      newlb = std::round(newlb);
+void LogHandler::snapIntBnds_(ConstVariablePtr p, double &newlb,
+                              double &newub) const
+{
+  if (integerVar(p)) {
+    if (std::isfinite(newlb)) {
+      const double near = std::round(newlb);
+      newlb = std::fabs(newlb - near) < bTol_ ? near : std::ceil(newlb);
     }
-    if (std::fabs(newub - std::round(newub)) < bTol_) {
-      newub = std::round(newub);
-    }
-    // lower bound: ceil unless newlb is within bTol_ above an integer
-    if (newlb - std::floor(newlb) < bTol_) {
-      newlb = std::floor(newlb);
-    } else {
-      newlb = std::ceil(newlb);
-    }
-    // upper bound: floor unless newub is withineTol_ below an integer
-    if (std::ceil(newub) - newub < bTol_) {
-      newub = std::ceil(newub);
-    } else {
-      newub = std::floor(newub);
+    if (std::isfinite(newub)) {
+      const double near = std::round(newub);
+      newub = std::fabs(newub - near) < bTol_ ? near : std::floor(newub);
     }
   }
+}
 
-  // tighten bounds if possible (counted once per variable)
-  bool tightened = false;
-  if (newlb > lb) {
-    lb = newlb;
-    tightened = true;
+int LogHandler::updatePBnds_(VariablePtr p, double lb, double ub, bool *changed)
+{
+  snapIntBnds_(p, lb, ub);
+  lb = std::max(lb, p->getLb());
+  ub = std::min(ub, p->getUb());
+  if (lb > ub) {
+    return lb - ub > bTol_ ? -1 : 0;
   }
-  if (newub < ub) {
-    ub = newub;
-    tightened = true;
-  }
-  if (tightened) {
-    *changed = true;
-    ++pStats_.vBnd;
-  }
-
-  // infeasibility check
-  if (lb > ub + bTol_) {
-#if SPEW
-    log_->msgStream(LogDebug2) << me_ << "Infeasible bounds for variable "
-                               << p->getName() << ": [" << lb << ", " << ub
-                               << "]" << std::endl;
-#endif
-    return -1;
-  }
-
-  // treat nearly-equal bounds as fixed
-  if (std::fabs(ub - lb) <= vTol_) {
-    double mid = 0.5 * (lb + ub);
-    lb = mid;
-    ub = mid;
-  }
-
-  // apply changes
-  if (*changed) {
+  if (lb > p->getLb() || ub < p->getUb()) {
     p->setLb_(lb);
     p->setUb_(ub);
+    *changed = true;
+    ++pStats_.vBnd;
   }
   return 0;
 }
 
-bool LogHandler::addDefaultLogBounds_(LogConsPtr cd, bool *changed)
-{
-  VariablePtr x = (VariablePtr) cd->iv;
- 
-  if (x->getLb() < LBd_) {
-    if (updatePBnds_(x, LBd_, x->getUb(), changed) < 0) {
-      return true;
-    }
-    ++bStats_.dlb;
-  }
-  if (x->getUb() > UBd_) {
-    if (updatePBnds_(x, x->getLb(), UBd_, changed) < 0) {
-      return true;
-    }
-    ++bStats_.dub;
-  }
-  return false;
-}
-
-
-
 bool LogHandler::varBndsFromCons_(bool *changed)
 {
   for (LogConsIter it = consd_.begin(); it != consd_.end(); ++it) {
-    if (addDefaultLogBounds_(*it, changed) || propLogBnds_(*it, changed)) {
+    if (propLogBnds_(*it, changed)) {
       return true;
     }
   }
@@ -586,13 +513,103 @@ SolveStatus LogHandler::presolve(PreModQ *, bool *changed, Solution **)
   return inf ? SolvedInfeasible : Finished;
 }
 
-bool LogHandler::presolveNode(RelaxationPtr,
+bool LogHandler::presolveNode(RelaxationPtr rel,
                               NodePtr,
                               SolutionPoolPtr,
-                              ModVector &,
-                              ModVector &)
+                              ModVector &p_mods,
+                              ModVector &r_mods)
 {
-  return false;
+  double stime = timer_->query();
+  bool inf = false;
+
+  bool changed;
+  do {
+    changed = false;
+    for (LogConsIter it = consd_.begin(); it != consd_.end(); ++it) {
+      if (propLogNodeBnds_(**it, rel, p_mods, r_mods, &changed)) {
+        inf = true;
+        break;
+      }
+    }
+  } while (changed && !inf);
+
+  if (!inf && modRel_) {
+    for (LogConsIter it = consd_.begin(); it != consd_.end(); ++it) {
+      ModificationPtr mod = addSecant_(**it, rel);
+      if (mod) {
+        r_mods.push_back(mod);
+      }
+    }
+  }
+  pStats_.nodeTime += timer_->query() - stime;
+  return inf;                       // true => prune node
+}
+
+bool LogHandler::propLogNodeBnds_(LogCons &cd, RelaxationPtr rel,
+                                  ModVector &p_mods, ModVector &r_mods,
+                                  bool *changed)
+{
+  VariablePtr x = cd.riv;
+  VariablePtr y = cd.rov;
+  double xl = x->getLb(), xu = x->getUb();
+  if (modProb_) {
+    xl = std::max(xl, cd.iv->getLb());
+    xu = std::min(xu, cd.iv->getUb());
+  }
+  if (xu <= 0.0 || tightenNode_(y, logLower(xl), logUpper(xu), rel,
+                                p_mods, r_mods, changed) < 0) {
+    return true;
+  }
+  double yl = y->getLb(), yu = y->getUb();
+  if (modProb_) {
+    yl = std::max(yl, cd.ov->getLb());
+    yu = std::min(yu, cd.ov->getUb());
+  }
+  return tightenNode_(x, expLower(yl, x), expUpper(yu), rel,
+                      p_mods, r_mods, changed) < 0;
+}
+
+int LogHandler::tightenNode_(VariablePtr rv, double lb, double ub,
+                             RelaxationPtr rel, ModVector &p_mods,
+                             ModVector &r_mods, bool *changed)
+{
+  VariablePtr pv = modProb_ ? rel->getOriginalVar(rv) : 0;
+  snapIntBnds_(pv ? pv : rv, lb, ub);
+  lb = std::max(lb, rv->getLb());
+  ub = std::min(ub, rv->getUb());
+  if (pv) {
+    lb = std::max(lb, pv->getLb());
+    ub = std::min(ub, pv->getUb());
+  }
+  if (lb > ub) {
+    return lb - ub > bTol_ ? -1 : 0;
+  }
+  if (pv) {
+    applyBnds_(pv, p_, lb, ub, p_mods, changed);
+  }
+  if (modRel_) {
+    applyBnds_(rv, rel, lb, ub, r_mods, changed);
+  }
+  return 0;
+}
+
+void LogHandler::applyBnds_(VariablePtr v, ProblemPtr problem, double lb,
+                            double ub, ModVector &mods, bool *changed)
+{
+  if (lb > v->getLb()) {
+    VarBoundModPtr m = new VarBoundMod(v, Lower, lb);
+    m->applyToProblem(problem);
+    mods.push_back(m);
+    *changed = true;
+    ++pStats_.nodeBnd;
+  }
+  if (ub < v->getUb()) {
+    VarBoundModPtr m = new VarBoundMod(v, Upper, ub);
+    m->applyToProblem(problem);
+    mods.push_back(m);
+    *changed = true;
+    ++pStats_.nodeBnd;
+  }
 }
 
 std::string LogHandler::getName() const
@@ -608,8 +625,8 @@ void LogHandler::writeStats(std::ostream &out) const
       << me_ << "Number of log constraints       = " << consd_.size() << std::endl
       << me_ << "Times variables tightened       = " << pStats_.vBnd << std::endl
       << me_ << "Time taken in presolve          = " << pStats_.time << std::endl
-      << me_ << "Variables given default lb      = " << bStats_.dlb << std::endl
-      << me_ << "Variables given default ub      = " << bStats_.dub << std::endl;
+      << me_ << "Node bounds tightened          = " << pStats_.nodeBnd << std::endl
+      << me_ << "Time taken in node presolve    = " << pStats_.nodeTime << std::endl;
  
   out << me_ << "Statistics for relaxation by LogHandler:" << std::endl
       << me_ << "Time taken in relaxation        = " << relTime_ << std::endl;

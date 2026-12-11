@@ -22,6 +22,8 @@
 #include "AbsHandler.h"
 #include "Function.h"
 #include "LinMods.h"
+#include "LinConMod.h"
+#include "Constraint.h"
 #include "Logger.h"
 #include "Node.h"
 #include "Relaxation.h"
@@ -38,12 +40,12 @@ AbsHandler::AbsHandler(EnvPtr env, ProblemPtr problem)
     pStats_(),
     UBd_(1e15),
     eTol_(1e-5),
-    vTol_(1e-6),
     p_(problem),
     log_(env->getLogger()),
     timer_(env->getTimer()),
     relTime_(0.0)
 {
+  setModFlags(true, true);
 }
 
 AbsHandler::~AbsHandler()
@@ -63,6 +65,13 @@ void AbsHandler::addConstraint(ConstraintPtr newcon, ConstVariablePtr ivar,
 
 void AbsHandler::addLin_(AbsCons &cd, RelaxationPtr rel)
 {
+  if (cd.riv == cd.rov) {
+    // x = |x| reduces to x >= 0.
+    LinearFunctionPtr lf = new LinearFunction();
+    lf->addTerm(cd.riv, 1.0);
+    rel->newConstraint(new Function(lf), 0.0, INFINITY);
+    return;
+  }
   for (int i = 0; i < 2; ++i) {
     LinearFunctionPtr lf = (LinearFunctionPtr) new LinearFunction();
     lf->addTerm(cd.rov, 1.0);
@@ -71,21 +80,11 @@ void AbsHandler::addLin_(AbsCons &cd, RelaxationPtr rel)
   }
 }
 
-void AbsHandler::addSecant_(AbsCons &cd, RelaxationPtr rel)
+ModificationPtr AbsHandler::addSecant_(AbsCons &cd, RelaxationPtr rel)
 {
   double rlb = cd.riv->getLb(), rub = cd.riv->getUb();
 
-  // skip only if each bound is unchanged, or tightened by at most eTol_.
-  // The tolerance is used only while x straddles 0: once x is on one side,
-  // the row y <= +-x must be written so that the relaxation is exact.
-  double tol = (rlb < 0.0 && rub > 0.0) ? eTol_ : 0.0;
-  if (cd.secCon &&
-      (rlb == cd.lastLb || (rlb > cd.lastLb && rlb - cd.lastLb <= tol)) &&
-      (rub == cd.lastUb || (rub < cd.lastUb && cd.lastUb - rub <= tol))) {
-    return;
-  }
-  cd.lastLb = rlb;
-  cd.lastUb = rub;
+  if (cd.riv == cd.rov) return nullptr;
 
   double a = rlb, b = rub;
   double m = 0.0, lb = -INFINITY, ub = INFINITY;
@@ -97,7 +96,7 @@ void AbsHandler::addSecant_(AbsCons &cd, RelaxationPtr rel)
     ub = 0.0;
   } else if (a > -UBd_ && b < UBd_) {   // y = ((a + b)x - 2ab)/(b - a)
     m = (a + b) / (b - a);
-    ub = -2.0 * a * b / (b - a);
+    // Set the intercept below after LinearFunction stores the slope.
   } else if (a > -UBd_) {               // unbounded above: slope 1 through (a,|a|)
     m = 1.0;
     ub = -2.0 * a;
@@ -111,27 +110,39 @@ void AbsHandler::addSecant_(AbsCons &cd, RelaxationPtr rel)
   if (m != 0.0) {
     lf->addTerm(cd.riv, -m);
   }
-  if (cd.secCon) {
-    rel->changeConstraint(cd.secCon, lf, lb, ub);
-  } else {
-    cd.secCon = rel->newConstraint((FunctionPtr) new Function(lf), lb, ub);
+  const double k = lf->getWeight(cd.riv);
+  if (!pos && !neg && a > -UBd_ && b < UBd_) {
+    // The stored slope can differ from -m when a tiny coefficient is dropped.
+    ub = std::nextafter(std::max(std::fma(k, a, -a), std::fma(k, b, b)), INFINITY);
   }
+  if (!cd.secCon) {
+    cd.secCon = rel->newConstraint(new Function(lf), lb, ub);
+    return nullptr;
+  }
+  if (cd.secCon->getUb() == ub && cd.secCon->getLinearFunction()->getWeight(cd.riv) == k) {
+    delete lf;
+    return nullptr;
+  }
+  LinConModPtr mod = new LinConMod(cd.secCon, lf, lb, ub);
+  mod->applyToProblem(rel);
+  return mod;
 }
 
-void AbsHandler::relaxAbs_(AbsCons &cd, RelaxationPtr rel, bool init)
+ModificationPtr AbsHandler::relaxAbs_(AbsCons &cd, RelaxationPtr rel, bool init)
 {
   if (init) {
     cd.riv = rel->getVariable(cd.iv->getIndex());
     cd.rov = rel->getVariable(cd.ov->getIndex());
-    cd.lastLb = cd.lastUb = NAN;
+    cd.secCon = nullptr;
     if (cd.riv->getLb() <= -UBd_) ++bStats_.dlb;   // infinite
     if (cd.riv->getUb() >= UBd_) ++bStats_.dub;
   }
-  addSecant_(cd, rel);        // created at root, overwritten at later nodes
+  ModificationPtr mod = addSecant_(cd, rel);
   if (init) {
     // if (cd.sense != 'G')   // not required: only equalities
     addLin_(cd, rel);         // y >= +-x: global, exact
   }
+  return mod;
 }
 
 void AbsHandler::relaxInitInc(RelaxationPtr rel, SolutionPool *, bool *is_inf)
@@ -144,11 +155,14 @@ void AbsHandler::relaxInitInc(RelaxationPtr rel, SolutionPool *, bool *is_inf)
   relTime_ += timer_->query() - stime;
 }
 
-void AbsHandler::relaxNodeInc(NodePtr, RelaxationPtr rel, bool *is_infeasible)
+void AbsHandler::relaxNodeInc(NodePtr node, RelaxationPtr rel, bool *is_infeasible)
 {
   double stime = timer_->query();
   for (AbsConsIter it = consd_.begin(); it != consd_.end(); ++it) {
-    relaxAbs_(**it, rel, false);
+    if (modRel_) {
+      ModificationPtr mod = relaxAbs_(**it, rel, false);
+      if (mod) node->addRMod(mod);
+    }
   }
   *is_infeasible = false;
   relTime_ += timer_->query() - stime;
@@ -291,61 +305,90 @@ Branches AbsHandler::getBranches(BrCandPtr cand, DoubleVector &,
   return branches;
 }
 
-bool AbsHandler::propAbsBnds_(AbsConsPtr cd, bool *changed)
+AbsHandler::Interval AbsHandler::bounds_(VariablePtr v)
 {
-  ConstVariablePtr x = cd->iv, y = cd->ov;
-
-  // bounds can be propagated only through the equality (always the case)
-  // if (cd->sense != 'E') { return false; }
-
-  // x -> y: y in [dist(0, [xlb,xub]), max(|xlb|,|xub|)]
-  double xlb = x->getLb(), xub = x->getUb();
-  double lo = (xlb > 0.0) ? xlb : (xub < 0.0) ? -xub : 0.0;
-  double hi = std::max(std::fabs(xlb), std::fabs(xub));
-  if (updatePBnds_((VariablePtr) y, lo, hi, changed) < 0) {
-    return true;
-  }
-
-  // y -> x: |x| <= yub, and x cannot lie in (-ylb, ylb)
-  double ylb = y->getLb(), yub = y->getUb();   // re-read after tightening
-  lo = std::max(xlb, -yub);
-  hi = std::min(xub, yub);
-  if (xlb > -ylb) {
-    lo = std::max(lo, ylb);
-  }
-  if (xub < ylb) {
-    hi = std::min(hi, -ylb);
-  }
-  return updatePBnds_((VariablePtr) x, lo, hi, changed) < 0;
+  return {v->getLb(), v->getUb()};
 }
 
-int AbsHandler::updatePBnds_(VariablePtr p, double newlb, double newub,
-                             bool *changed)
+AbsHandler::Interval AbsHandler::intersect_(Interval a, Interval b)
 {
-  double lb, ub;
+  return {std::max(a.lb, b.lb), std::min(a.ub, b.ub)};
+}
 
-  if (p->getType() == Binary || p->getType() == ImplBin ||
-      p->getType() == Integer || p->getType() == ImplInt) {
-    newlb = std::ceil(newlb - eTol_);
-    newub = std::floor(newub + eTol_);
-  }
+bool AbsHandler::integral_(VariablePtr v)
+{
+  const VariableType t = v->getType();
+  return t == Integer || t == ImplInt || t == Binary || t == ImplBin;
+}
 
-  lb = std::max(p->getLb(), newlb);
-  ub = std::min(p->getUb(), newub);
-  if (lb > ub + eTol_) {
-    return -1;
-  }
-  if (ub - lb <= vTol_) {   // treat nearly equal bounds as fixed
-    lb = ub = 0.5 * (lb + ub);
-  }
-
-  if (lb != p->getLb() || ub != p->getUb()) {
-    p->setLb_(lb);
-    p->setUb_(ub);
+void AbsHandler::applyBnds_(VariablePtr v, ProblemPtr p, Interval a,
+                            ModVector &mods, bool *changed)
+{
+  if (a.lb > v->getLb()) {
+    VarBoundModPtr m = new VarBoundMod(v, Lower, a.lb);
+    m->applyToProblem(p);
+    mods.push_back(m);
     *changed = true;
-    ++pStats_.vBnd;
   }
-  return 0;
+  if (a.ub < v->getUb()) {
+    VarBoundModPtr m = new VarBoundMod(v, Upper, a.ub);
+    m->applyToProblem(p);
+    mods.push_back(m);
+    *changed = true;
+  }
+}
+
+bool AbsHandler::propAbsBnds_(AbsConsPtr cd, bool *changed, RelaxationPtr rel,
+                              ModVector *pm, ModVector *rm)
+{
+  VariablePtr x = cd->iv, y = cd->ov;
+  VariablePtr rx = rel ? rel->getRelaxationVar(x) : x;
+  VariablePtr ry = rel ? rel->getRelaxationVar(y) : y;
+  Interval xb = bounds_(rx), yb = bounds_(ry);
+  if (rel && modProb_) {
+    xb = intersect_(xb, bounds_(x));
+    yb = intersect_(yb, bounds_(y));
+  }
+  yb.lb = std::max(0.0, yb.lb);
+  Interval nx = {INFINITY, -INFINITY}, ny = nx;
+  const bool integerMagnitude = integral_(x) || integral_(y);
+  for (int sign : {1, -1}) {
+    if (x == y && sign < 0) continue;
+    Interval magnitude = sign > 0 ? xb : Interval{-xb.ub, -xb.lb};
+    magnitude = intersect_(magnitude, yb);
+    if (integerMagnitude) {
+      magnitude = intersect_(magnitude, {std::ceil(magnitude.lb - eTol_),
+                                        std::floor(magnitude.ub + eTol_)});
+    }
+    if (magnitude.lb > magnitude.ub) continue;
+    const Interval branch = sign > 0 ? magnitude : Interval{-magnitude.ub, -magnitude.lb};
+    nx = {std::min(nx.lb, branch.lb), std::max(nx.ub, branch.ub)};
+    ny = {std::min(ny.lb, magnitude.lb), std::max(ny.ub, magnitude.ub)};
+  }
+  if (nx.lb > nx.ub) return true;
+
+  if (!rel) {
+    VariablePtr vars[] = {x, y};
+    const Interval ranges[] = {nx, ny};
+    for (int i = 0; i < 2; ++i) {
+      if (ranges[i].lb > vars[i]->getLb() || ranges[i].ub < vars[i]->getUb()) {
+        vars[i]->setLb_(ranges[i].lb);
+        vars[i]->setUb_(ranges[i].ub);
+        ++pStats_.vBnd;
+        *changed = true;
+      }
+    }
+  } else {
+    if (modProb_) {
+      applyBnds_(x, p_, nx, *pm, changed);
+      applyBnds_(y, p_, ny, *pm, changed);
+    }
+    if (modRel_) {
+      applyBnds_(rx, rel, nx, *rm, changed);
+      applyBnds_(ry, rel, ny, *rm, changed);
+    }
+  }
+  return false;
 }
 
 bool AbsHandler::varBndsFromCons_(bool *changed)
@@ -368,9 +411,22 @@ SolveStatus AbsHandler::presolve(PreModQ *, bool *changed, Solution **)
   return inf ? SolvedInfeasible : Finished;
 }
 
-bool AbsHandler::presolveNode(RelaxationPtr, NodePtr, SolutionPoolPtr,
-                              ModVector &, ModVector &)
+bool AbsHandler::presolveNode(RelaxationPtr rel, NodePtr, SolutionPoolPtr,
+                              ModVector &p_mods, ModVector &r_mods)
 {
+  bool changed;
+  do {
+    changed = false;
+    for (AbsConsPtr cd : consd_) {
+      if (propAbsBnds_(cd, &changed, rel, &p_mods, &r_mods)) return true;
+    }
+  } while (changed);
+  if (modRel_) {
+    for (AbsConsPtr cd : consd_) {
+      ModificationPtr mod = addSecant_(*cd, rel);
+      if (mod) r_mods.push_back(mod);
+    }
+  }
   return false;
 }
 

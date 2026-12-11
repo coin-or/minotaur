@@ -78,13 +78,12 @@ namespace Minotaur {
       VariablePtr rov;           ///< Relaxation var for y
       ConstraintPtr secCon;      ///< Secant (chord) row
       ConstraintVector linCons;  ///< Three tangent rows
-      double lastLb;             ///< bounds of x the rows were last written with
-      double lastUb;
+      ConstraintVector cutRows;  ///< Reusable node-local separation rows
 
       RecipCons(ConstraintPtr newcon, ConstVariablePtr ivar,
                 ConstVariablePtr ovar)
         : con(newcon), iv(ivar), ov(ovar), riv(0), rov(0),
-          secCon(0), linCons(3), lastLb(NAN), lastUb(NAN)
+          secCon(0), linCons(3)
       {
       }
     };
@@ -109,32 +108,26 @@ namespace Minotaur {
     static const std::string me_;
     RecipPresolveStats pStats_;
     SepaStats sStats_;
-    double LBd_;    ///< |x| below this is "at the pole" (assumes |y| <= 1/LBd_)
-    double UBd_;    ///< |bound| above this counts as infinite
     double tMin_;   ///< tangent points are kept in [tMin_, tMax_] (numerics)
     double tMax_;
     double eTol_;   ///< violation tolerance (feasibility, branching, cuts)
-    double vTol_;   ///< lb and ub closer than this are treated as equal
     ProblemPtr p_;
     LoggerPtr log_;
     const Timer *timer_;   ///< shared timer from Environment
     double relTime_;       ///< time in relaxInitInc + relaxNodeInc
-     /// Range [lo, hi] of 1/t over t in [l, u]; false if t = 0 is the only value
-    bool recipRange_(double l, double u, double &lo, double &hi) const;
-    // Tangent cut at the current point (if violated)
-    void addCut_(VariablePtr x, VariablePtr y, double xval, double yval,
-                 RelaxationPtr rel, bool &ifcuts);
+    bool addCut_(RecipCons &cd, double xval, double yval, RelaxationPtr rel,
+                 ModVector &mods);
 
     // Tangent of y = 1/x at x0 (x0 = 0: free placeholder row). Creates the
     // row if 'row' is null, otherwise overwrites it.
     ConstraintPtr addTangent_(VariablePtr x, VariablePtr y, double x0,
-                              RelaxationPtr rel, ConstraintPtr row);
+                              RelaxationPtr rel, ConstraintPtr row, ModVector *mods = nullptr);
 
     // Three tangent rows over the current bounds of x
-    void addLin_(RecipCons &cd, RelaxationPtr rel);
+    void addLin_(RecipCons &cd, RelaxationPtr rel, ModVector *mods);
 
     // Chord row over the current bounds of x
-    void addSecant_(RecipCons &cd, RelaxationPtr rel);
+    void addSecant_(RecipCons &cd, RelaxationPtr rel, ModVector *mods);
 
     // Branching point for x (relaxation variable)
     double getBrPoint_(VariablePtr v, double xval) const;
@@ -147,15 +140,33 @@ namespace Minotaur {
 
     // Build/refresh the rows of one constraint. Returns true if the node
     // is infeasible.
-    bool relaxRecip_(RecipCons &cd, RelaxationPtr rel, bool init);
+    bool relaxRecip_(RecipCons &cd, RelaxationPtr rel, bool init, ModVector *mods = nullptr);
 
     // Bounds on y from bounds on x and vice versa. Returns true if infeasible.
-    bool propRecipBnds_(RecipConsPtr cd, bool *changed);
-
-    int updatePBnds_(VariablePtr p, double newlb, double newub,
-                     bool *changed);
+    bool propRecipBnds_(RecipConsPtr cd, bool *changed, RelaxationPtr rel = nullptr,
+                        ModVector *pm = nullptr, ModVector *rm = nullptr);
 
     bool varBndsFromCons_(bool *changed);
+
+    bool isInt_(VariablePtr v) const;
+
+    // Round [lb, ub] inward if v is integer-typed (within eTol_).
+    void roundIntBnds_(VariablePtr v, double &lb, double &ub);
+
+    // Apply [lb, ub] to v in problem/relaxation p as VarBoundMods.
+    void applyNodeBnds_(VariablePtr v, ProblemPtr p, double lb, double ub,
+                        ModVector &mods, bool *changed);
+
+    // Outward-rounded image [rlb, rub] of 1/x over x in [lb, ub], lb >= 0.
+    void recipBnds_(double lb, double ub, double &rlb, double &rub) const;
+
+    // Scaled tangent a*x + b*y (>= / <=) rhs at x0. False if x0 is unusable.
+    bool tangentAt_(double x0, double &a, double &b, double &rhs) const;
+
+    // Create the row if null, otherwise update it only if it changed.
+    ConstraintPtr setRow_(RelaxationPtr rel, ConstraintPtr row, VariablePtr x,
+                          VariablePtr y, LinearFunctionPtr lf, double lb,
+                          double ub, ModVector *mods);
   };
 
 }  // namespace Minotaur

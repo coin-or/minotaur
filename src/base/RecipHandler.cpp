@@ -15,6 +15,8 @@
 #include <iostream>
 #include <algorithm>
 #include <map>
+#include <limits>
+#include <stdexcept>
 #include "MinotaurConfig.h"
 #include "Branch.h"
 #include "BrVarCand.h"
@@ -22,6 +24,8 @@
 #include "RecipHandler.h"
 #include "Function.h"
 #include "LinMods.h"
+#include "LinConMod.h"
+#include "Constraint.h"
 #include "Logger.h"
 #include "Node.h"
 #include "QuadraticFunction.h"
@@ -35,17 +39,15 @@ const std::string RecipHandler::me_ = "RecipHandler: ";
 RecipHandler::RecipHandler(EnvPtr env, ProblemPtr problem)
   : pStats_(),
     sStats_(),
-    LBd_(1e-6),
-    UBd_(1e15),
     tMin_(1e-3),
     tMax_(1e6),
     eTol_(1e-5),
-    vTol_(1e-6),
     p_(problem),
     log_(env->getLogger()),
     timer_(env->getTimer()),
     relTime_(0.0)
 {
+  setModFlags(true, true);
 }
 
 
@@ -63,45 +65,111 @@ void RecipHandler::addConstraint(ConstraintPtr newcon, ConstVariablePtr ivar,
   consd_.push_back(new RecipCons(newcon, ivar, ovar));
 }
 
-bool RecipHandler::recipRange_(double l, double u, double &lo, double &hi) const
+bool RecipHandler::isInt_(VariablePtr v) const
 {
-  lo = -INFINITY;
-  hi = INFINITY;
-  if (l >= 0.0 && u <= 0.0) {
+  const VariableType t = v->getType();
+  return t == Integer || t == ImplInt || t == Binary || t == ImplBin;
+}
+
+void RecipHandler::roundIntBnds_(VariablePtr v, double &lb, double &ub)
+{
+  if (isInt_(v)) {
+    if (std::isfinite(lb)) {
+      const double n = std::round(lb);
+      lb = std::abs(lb - n) <= eTol_ ? n : std::ceil(lb);
+    }
+    if (std::isfinite(ub)) {
+      const double n = std::round(ub);
+      ub = std::abs(ub - n) <= eTol_ ? n : std::floor(ub);
+    }
+  }
+}
+
+void RecipHandler::applyNodeBnds_(VariablePtr v, ProblemPtr p, double lb,
+                                  double ub, ModVector &mods, bool *changed)
+{
+  if (lb > v->getLb()) {
+    VarBoundModPtr mod = new VarBoundMod(v, Lower, lb);
+    mod->applyToProblem(p);
+    mods.push_back(mod);
+    *changed = true;
+  }
+  if (ub < v->getUb()) {
+    VarBoundModPtr mod = new VarBoundMod(v, Upper, ub);
+    mod->applyToProblem(p);
+    mods.push_back(mod);
+    *changed = true;
+  }
+}
+
+void RecipHandler::recipBnds_(double lb, double ub, double &rlb,
+                              double &rub) const
+{
+  // Zero is an open endpoint; avoid reciprocals that overflow.
+  const double mx = std::numeric_limits<double>::max();
+  const double thr = 1.0 / mx;
+  rlb = ub <= thr ? mx : std::max(0.0, std::nextafter(1.0 / ub, -INFINITY));
+  rub = lb <= thr ? INFINITY : std::nextafter(1.0 / lb, INFINITY);
+}
+
+// With A,B > 0, A*|x| + B/|x| >= 2*sqrt(A*B). Coefficients are scaled to
+// survive LinearFunction's small-coefficient filter.
+bool RecipHandler::tangentAt_(double x0, double &a, double &b,
+                              double &rhs) const
+{
+  const double v = std::fabs(x0);
+  if (!(v >= 1e-12 && v <= 1e12)) {
     return false;
   }
-  if (l >= 0.0) {            // t > 0
-    lo = (u < UBd_) ? 1.0 / u : 0.0;
-    hi = (l > LBd_) ? 1.0 / l : INFINITY;
-  } else if (u <= 0.0) {     // t < 0
-    lo = (u < -LBd_) ? 1.0 / u : -INFINITY;
-    hi = (l > -UBd_) ? 1.0 / l : 0.0;
-  }
+  a = 1024.0 / v;
+  b = 1024.0 * v;
+  // Use the coefficients actually supplied and round each step downward.
+  const double prod = std::nextafter(a * b, 0.0);
+  rhs = std::copysign(2.0 * std::nextafter(std::sqrt(prod), 0.0), x0);
   return true;
 }
 
-
-// Tangent at x0: y + x/x0^2 >= 2/x0 if x0 > 0 (convex side),
-//                y + x/x0^2 <= 2/x0 if x0 < 0 (concave side).
-ConstraintPtr RecipHandler::addTangent_(VariablePtr x, VariablePtr y,
-                                        double x0, RelaxationPtr rel,
-                                        ConstraintPtr row)
+ConstraintPtr RecipHandler::setRow_(RelaxationPtr rel, ConstraintPtr row,
+                                    VariablePtr x, VariablePtr y,
+                                    LinearFunctionPtr lf, double lb, double ub,
+                                    ModVector *mods)
 {
-  double lb = -INFINITY, ub = INFINITY;
-  LinearFunctionPtr lf = (LinearFunctionPtr) new LinearFunction();
-  lf->addTerm(y, 1.0);
-  if (x0 != 0.0) {
-    lf->addTerm(x, 1.0 / (x0 * x0));
-    (x0 > 0.0 ? lb : ub) = 2.0 / x0;
+  if (!row) {
+    return rel->newConstraint(new Function(lf), lb, ub);
   }
-  if (row) {
-    rel->changeConstraint(row, lf, lb, ub);
-    return row;
+  if (row->getLb() == lb && row->getUb() == ub &&
+      row->getLinearFunction()->getWeight(x) == lf->getWeight(x) &&
+      row->getLinearFunction()->getWeight(y) == lf->getWeight(y)) {
+    delete lf;
+  } else {
+    assert(mods);
+    LinConModPtr m = new LinConMod(row, lf, lb, ub);
+    m->applyToProblem(rel);
+    mods->push_back(m);
   }
-  return rel->newConstraint((FunctionPtr) new Function(lf), lb, ub);
+  return row;
 }
 
-void RecipHandler::addLin_(RecipCons &cd, RelaxationPtr rel)
+ConstraintPtr RecipHandler::addTangent_(VariablePtr x, VariablePtr y,
+                                        double x0, RelaxationPtr rel,
+                                        ConstraintPtr row, ModVector *mods)
+{
+  double lb = -INFINITY, ub = INFINITY;
+  double a = 0.0, b = 0.0, rhs = 0.0;
+  LinearFunctionPtr lf = new LinearFunction();
+  if (tangentAt_(x0, a, b, rhs)) {
+    lf->addTerm(x, a);
+    lf->addTerm(y, b);
+    if (lf->getWeight(x) == a && lf->getWeight(y) == b) {
+      (x0 > 0.0 ? lb : ub) = rhs;
+    }
+  } else {
+    lf->addTerm(y, 1.0);
+  }
+  return setRow_(rel, row, x, y, lf, lb, ub, mods);
+}
+
+void RecipHandler::addLin_(RecipCons &cd, RelaxationPtr rel, ModVector *mods)
 {
   double a = cd.riv->getLb(), b = cd.riv->getUb();
   int s = (a >= 0.0) ? 1 : (b <= 0.0) ? -1 : 0;
@@ -122,66 +190,73 @@ void RecipHandler::addLin_(RecipCons &cd, RelaxationPtr rel)
   }
   for (int i = 0; i < 3; ++i) {
     cd.linCons[i] = addTangent_(cd.riv, cd.rov, use ? s * p[i] : 0.0, rel,
-                                cd.linCons[i]);
+                                cd.linCons[i], mods);
   }
 }
 
-void RecipHandler::addSecant_(RecipCons &cd, RelaxationPtr rel)
+void RecipHandler::addSecant_(RecipCons &cd, RelaxationPtr rel, ModVector *mods)
 {
-  double rlb = cd.riv->getLb(), rub = cd.riv->getUb();
-  double a = rlb, b = rub;
-  double m = 0.0, lb = -INFINITY, ub = INFINITY;
-  bool pos = (a >= LBd_), neg = (b <= -LBd_);
-
-  // y = 1/x is convex for x > 0 (chord overestimates), concave for x < 0 (chord underestimates)
-  if (pos || neg) {
-    double c;
-    if (std::fabs(pos ? b : a) < UBd_) {   // y = (a + b - x)/(ab)
-      m = -1.0 / (a * b);
-      c = (a + b) / (a * b);
-    } else {                               // unbounded end: flat row
-      c = 1.0 / (pos ? a : b);
-    }
-    (pos ? ub : lb) = c;
-  }
-
-  LinearFunctionPtr lf = (LinearFunctionPtr) new LinearFunction();
+  const double xl = cd.riv->getLb(), xu = cd.riv->getUb();
+  const bool pos = xl > 0.0, neg = xu < 0.0;
+  double lb = -INFINITY, ub = INFINITY;
+  LinearFunctionPtr lf = new LinearFunction();
   lf->addTerm(cd.rov, 1.0);
-  if (m != 0.0) {
-    lf->addTerm(cd.riv, -m);
+  if (pos || neg) {
+    const double tl = pos ? xl : -xu, tu = pos ? xu : -xl;   // as |x|
+    double lo, rhs;
+    recipBnds_(tl, tu, lo, rhs);   // valid horizontal bound on this branch
+    if (tl >= 1e-12 && tu <= 1e12) {
+      const double slope = (1.0 / tl) / tu;
+      // Use a flat bound for slopes outside the practical LP range.
+      if (slope <= 1e12) lf->addTerm(cd.riv, slope);
+      const double a = lf->getWeight(cd.riv);
+      if (a > 0.0) {
+        // For the stored slope the convex expression attains its maximum
+        // at an endpoint. Round both evaluations upward.
+        const auto upper = [a](double v) {
+          const double inv = std::nextafter(1.0 / v, INFINITY);
+          return std::nextafter(std::fma(a, v, inv), INFINITY);
+        };
+        rhs = std::max(upper(tl), upper(tu));
+      }
+    }
+    if (pos) ub = rhs;
+    else lb = -rhs;
   }
-  if (cd.secCon) {
-    rel->changeConstraint(cd.secCon, lf, lb, ub);
-  } else {
-    cd.secCon = rel->newConstraint((FunctionPtr) new Function(lf), lb, ub);
-  }
+  cd.secCon = setRow_(rel, cd.secCon, cd.riv, cd.rov, lf, lb, ub, mods);
 }
 
-bool RecipHandler::relaxRecip_(RecipCons &cd, RelaxationPtr rel, bool init)
+bool RecipHandler::relaxRecip_(RecipCons &cd, RelaxationPtr rel, bool init, ModVector *mods)
 {
   if (init) {
     cd.riv = rel->getVariable(cd.iv->getIndex());
     cd.rov = rel->getVariable(cd.ov->getIndex());
-    cd.lastLb = cd.lastUb = NAN;
+    cd.secCon = nullptr;
+    cd.linCons.assign(3, nullptr);
+    cd.cutRows.clear();
   }
-  double a = cd.riv->getLb(), b = cd.riv->getUb();
-
-  // x confined to the pole neighbourhood: no feasible point
-  if (a >= -LBd_ && b <= LBd_) {
-    return true;
-  }
-  // rows already written for these bounds (also the only place this is
-  // checked, so addSecant_ always sees fresh bounds)
-  if (a == cd.lastLb && b == cd.lastUb) {
+  const double a = cd.riv->getLb(), b = cd.riv->getUb();
+  const double yl = cd.rov->getLb(), yu = cd.rov->getUb();
+  // Infinite bounds are open endpoints, never admissible variable values.
+  if (a > b || a == INFINITY || b == -INFINITY ||
+      yl > yu || yl == INFINITY || yu == -INFINITY ||
+      (a == 0.0 && b == 0.0) || (yl == 0.0 && yu == 0.0)) return true;
+  if (cd.riv == cd.rov) {
+    // x = 1/x has only -1 and +1. Use a single hull row for this case.
+    const bool neg = a <= -1.0 && b >= -1.0;
+    const bool pos = a <= 1.0 && b >= 1.0;
+    if (!neg && !pos) return true;
+    LinearFunctionPtr lf = new LinearFunction();
+    lf->addTerm(cd.riv, 1.0);
+    cd.secCon = setRow_(rel, cd.secCon, cd.riv, cd.rov, lf,
+                        neg ? -1.0 : 1.0, pos ? 1.0 : -1.0, mods);
     return false;
   }
-  cd.lastLb = a;
-  cd.lastUb = b;
-
-  addSecant_(cd, rel);
-  addLin_(cd, rel);
+  addSecant_(cd, rel, mods);
+  addLin_(cd, rel, mods);
   return false;
 }
+
 
 void RecipHandler::relaxInitInc(RelaxationPtr rel, SolutionPool *,
                                 bool *is_inf)
@@ -197,12 +272,18 @@ void RecipHandler::relaxInitInc(RelaxationPtr rel, SolutionPool *,
   relTime_ += timer_->query() - stime;
 }
 
-void RecipHandler::relaxNodeInc(NodePtr, RelaxationPtr rel, bool *is_inf)
+void RecipHandler::relaxNodeInc(NodePtr node, RelaxationPtr rel, bool *is_inf)
 { 
   double stime = timer_->query();
   *is_inf = false;
   for (RecipConsIter it = consd_.begin(); it != consd_.end(); ++it) {
-    if (relaxRecip_(**it, rel, false)) {
+    if (!modRel_) continue;
+    ModVector mods;
+    const bool inf = relaxRecip_(**it, rel, false, &mods);
+    for (ModificationPtr mod : mods) {
+      node->addRMod(mod);
+    }
+    if (inf) {
       *is_inf = true;
       break;
     }
@@ -214,26 +295,19 @@ double RecipHandler::getViol_(const RecipCons &cd, const DoubleVector &x) const
 {
   double xval = x[cd.riv->getIndex()];
   double fhat = x[cd.rov->getIndex()];
-  double xlb = cd.riv->getLb();
-  double xub = cd.riv->getUb();
-
-  // x fixed away from the pole: relaxation is exact, nothing to branch on
-  if (xub - xlb < vTol_ && std::fabs(xlb) >= LBd_) {
-    return 0.0;
+  if (!std::isfinite(xval) || !std::isfinite(fhat) ||
+      xval == 0.0 || fhat == 0.0 || std::signbit(xval) != std::signbit(fhat)) {
+    return 1.0;
   }
-  // at the pole: maximal violation; getBrPoint_ guarantees this shrinks
-  if (std::fabs(xval) < LBd_) {
-    return 1e6;
-  }
-
-  double fval = 1.0 / xval;
-  double absViol = std::fabs(fhat - fval);
-  double relViol = absViol;
-
-  if (std::fabs(fval) + absViol > 1.0) {
-    relViol = absViol / (std::fabs(fval) + absViol);
-  }
-  return relViol;
+  // |xy-1|/max(1,xy) on a single sign branch. Decompose powers of two
+  // so extreme products never overflow and tiny reciprocals keep their scale.
+  int ex, ey;
+  double mx = std::frexp(std::fabs(xval), &ex);
+  double my = std::frexp(std::fabs(fhat), &ey);
+  int e = ex + ey;
+  if (e < -54 || e > 56) return 1.0;
+  double scaled = std::ldexp(mx, e);
+  return std::fabs(std::fma(scaled, my, -1.0)) / std::max(1.0, scaled * my);
 }
 
 bool RecipHandler::isFeasible(ConstSolutionPtr sol, RelaxationPtr rel,
@@ -242,11 +316,12 @@ bool RecipHandler::isFeasible(ConstSolutionPtr sol, RelaxationPtr rel,
   return isFeasible_(sol, rel, should_prune, inf_meas);
 }
 
-bool RecipHandler::isFeasible_(ConstSolutionPtr sol, RelaxationPtr, bool &,
+bool RecipHandler::isFeasible_(ConstSolutionPtr sol, RelaxationPtr rel, bool &should_prune,
                              double &inf_meas)
 {
   const double *primal = sol->getPrimal();
-  DoubleVector x(primal, primal + p_->getNumVars());
+  should_prune = false;
+  DoubleVector x(primal, primal + rel->getNumVars());
   bool isfeas = true;
   inf_meas = 0.0;
 
@@ -265,26 +340,45 @@ bool RecipHandler::isFeasible_(ConstSolutionPtr sol, RelaxationPtr, bool &,
   return isfeas;
 }
 
-void RecipHandler::addCut_(VariablePtr x, VariablePtr y, double xval,
-                           double yval, RelaxationPtr rel, bool &ifcuts)
+bool RecipHandler::addCut_(RecipCons &cd, double xval, double yval,
+                            RelaxationPtr rel, ModVector &mods)
 {
-  double f = 1.0 / xval;
-  // d > 0: y is on the side of 1/x that the tangent at xval cuts off
-  double d = (xval > 0.0) ? f - yval : yval - f;
-
-  ifcuts = (d > eTol_ * std::max(1.0, std::fabs(f)));
-  if (ifcuts) {
-    addTangent_(x, y, xval, rel, 0);
+  double a, b, rhs;
+  if (cd.riv == cd.rov || !tangentAt_(xval, a, b, rhs) || !std::isfinite(yval)) return false;
+  const long double activity = static_cast<long double>(a) * xval +
+                               static_cast<long double>(b) * yval;
+  const long double gap = xval > 0 ? rhs - activity : activity - rhs;
+  if (!(gap > eTol_ * std::fabs(rhs))) return false;
+  const auto sameTangent = [&](ConstraintPtr c) {
+    return c && (xval > 0 ? c->getLb() : c->getUb()) == rhs &&
+           c->getLinearFunction()->getWeight(cd.riv) == a &&
+           c->getLinearFunction()->getWeight(cd.rov) == b;
+  };
+  if (std::any_of(cd.linCons.begin(), cd.linCons.end(), sameTangent) ||
+      std::any_of(cd.cutRows.begin(), cd.cutRows.end(), sameTangent)) return false;
+  ConstraintPtr row = nullptr;
+  for (ConstraintPtr c : cd.cutRows) {
+    if (c->getLb() == -INFINITY && c->getUb() == INFINITY) {
+      row = c;
+      break;
+    }
   }
+  if (!row) {
+    row = addTangent_(cd.riv, cd.rov, 0.0, rel, nullptr);
+    cd.cutRows.push_back(row);
+  }
+  addTangent_(cd.riv, cd.rov, xval, rel, row, &mods);
+  return row->getLb() > -INFINITY || row->getUb() < INFINITY;
 }
 
 void RecipHandler::separate(ConstSolutionPtr sol, NodePtr, RelaxationPtr rel,
                             CutManager *, SolutionPoolPtr, ModVector &,
-                            ModVector &, bool *sol_found, SeparationStatus *)
+                            ModVector &r_mods, bool *sol_found, SeparationStatus *status)
 {
   const double *x = sol->getPrimal();
   ++sStats_.iters;
   *sol_found = false;
+  *status = SepaContinue;
 
   for (RecipConsIter it = consd_.begin(); it != consd_.end(); ++it) {
     RecipCons *cd = *it;
@@ -292,19 +386,14 @@ void RecipHandler::separate(ConstSolutionPtr sol, NodePtr, RelaxationPtr rel,
     VariablePtr y_var = rel->getRelaxationVar(cd->ov);
     double xval = x[x_var->getIndex()];
     double yval = x[y_var->getIndex()];
-    bool added = false;
 
-    // near the pole the tangent is badly scaled: leave it to branching
-    if (std::fabs(xval) < tMin_) {
-      continue;
-    }
     // The tangent at xval is valid only if the whole node domain lies on
     // xval's side of the pole.
     if (xval > 0.0 ? x_var->getLb() < 0.0 : x_var->getUb() > 0.0) {
       continue;
     }
-    addCut_(x_var, y_var, xval, yval, rel, added);
-    if (added) {
+    if (addCut_(*cd, xval, yval, rel, r_mods)) {
+      *status = SepaResolve;
       ++sStats_.tangentcuts;
     }
   }
@@ -322,6 +411,10 @@ void RecipHandler::getBranchingCandidates(RelaxationPtr, const DoubleVector &x,
     double curviol = getViol_(**it, x);
     if (curviol > eTol_) {
       ConstVariablePtr v = (*it)->riv;
+      if (!std::isfinite(getBrPoint_(v, x[v->getIndex()]))) {
+        v = (*it)->rov;
+        if (!std::isfinite(getBrPoint_(v, x[v->getIndex()]))) continue;
+      }
       curc_it = allCands.find(v);
       if (curc_it == allCands.end()) {
         allCands[v] = curviol;
@@ -339,36 +432,45 @@ void RecipHandler::getBranchingCandidates(RelaxationPtr, const DoubleVector &x,
   }
 }
 
-// x straddles 0: branch at 0. x touches 0: branch at +-lbd, so that the
-// child inside the pole neighbourhood is pruned in relaxRecip_ and the other
-// one is pole-free. Otherwise: LP value pushed 10% inside the bounds.
+// NaN indicates that no finite double is strictly inside the interval.
 double RecipHandler::getBrPoint_(VariablePtr v, double xval) const
 {
-  double lb = v->getLb(), ub = v->getUb();
-
-  if (lb < -LBd_ && ub > LBd_) {
-    return 0.0;
+  const double lb = v->getLb(), ub = v->getUb();
+  if (!(lb < ub)) return NAN;
+  if (lb < 0.0 && ub > 0.0) return 0.0;
+  const double first = std::nextafter(lb, ub);
+  const double last = std::nextafter(ub, lb);
+  if (first > last || !std::isfinite(first) || !std::isfinite(last)) return NAN;
+  double split;
+  if (std::isfinite(lb) && std::isfinite(ub)) {
+    const double width = ub - lb; // one sign: finite
+    split = std::isfinite(xval) ? std::min(std::max(xval, lb + 0.1 * width),
+                                           ub - 0.1 * width)
+                                : lb + 0.5 * width;
+  } else if (std::isfinite(xval) && xval >= first && xval <= last) {
+    split = xval;
+  } else {
+    const double end = std::isfinite(lb) ? lb : ub;
+    const double mx = std::numeric_limits<double>::max();
+    const double step = std::max(1.0, std::fabs(end));
+    split = step >= mx - std::fabs(end) ? std::copysign(mx, end)
+             : (std::isfinite(lb) ? end + step : end - step);
   }
-  if (lb >= -LBd_ && lb < LBd_) {
-    return LBd_;
-  }
-  if (ub > -LBd_ && ub <= LBd_) {
-    return -LBd_;
-  }
-  lb = std::max(lb, -tMax_);   // cap unbounded domains
-  ub = std::min(ub, tMax_);
-  double margin = 0.1 * (ub - lb);
-  return std::min(std::max(xval, lb + margin), ub - margin);
+  return std::min(std::max(split, first), last);
 }
+
 
 ModificationPtr RecipHandler::getBrMod(BrCandPtr cand, DoubleVector &x,
                                        RelaxationPtr, BranchDirection brdir)
 {
-  LinModsPtr lmods = (LinModsPtr) new LinMods();
   BrVarCandPtr vcand = dynamic_cast<BrVarCand *>(cand);
   VariablePtr v = vcand->getVar();
   double value = getBrPoint_(v, x[v->getIndex()]);
 
+  if (!std::isfinite(value)) {
+    throw std::logic_error("RecipHandler: stale branching candidate has no interior split");
+  }
+  LinModsPtr lmods = new LinMods();
   VarBoundModPtr bmod = (VarBoundModPtr) new VarBoundMod(
       v, (brdir == DownBranch) ? Upper : Lower, value);
   lmods->insert(bmod);
@@ -382,6 +484,9 @@ Branches RecipHandler::getBranches(BrCandPtr cand, DoubleVector &x,
   VariablePtr v = vcand->getVar();   // relaxation variable
   VariablePtr v2 = 0;                // original variable
   double value = getBrPoint_(v, x[v->getIndex()]);
+  if (!std::isfinite(value)) {
+    throw std::logic_error("RecipHandler: stale branching candidate has no interior split");
+  }
   VarBoundModPtr mod;
   Branches branches = (Branches) new BranchPtrVector();
 
@@ -421,54 +526,89 @@ Branches RecipHandler::getBranches(BrCandPtr cand, DoubleVector &x,
   return branches;
 }
 
-bool RecipHandler::propRecipBnds_(RecipConsPtr cd, bool *changed)
+bool RecipHandler::propRecipBnds_(RecipConsPtr cd, bool *changed,
+                                 RelaxationPtr rel, ModVector *pm, ModVector *rm)
 {
-  double lo, hi;
+  VariablePtr x = cd->iv, y = cd->ov;
+  VariablePtr rx = rel ? rel->getRelaxationVar(x) : x;
+  VariablePtr ry = rel ? rel->getRelaxationVar(y) : y;
+  double xl = rx->getLb(), xu = rx->getUb();
+  double yl = ry->getLb(), yu = ry->getUb();
+  if (rel && modProb_) {
+    xl = std::max(xl, x->getLb());
+    xu = std::min(xu, x->getUb());
+    yl = std::max(yl, y->getLb());
+    yu = std::min(yu, y->getUb());
+  }
 
-  // x -> y
-  if (!recipRange_(cd->iv->getLb(), cd->iv->getUb(), lo, hi)) {
-    return true;
+  if (xl > xu || xl == INFINITY || xu == -INFINITY ||
+      yl > yu || yl == INFINITY || yu == -INFINITY) return true;
+
+  // Hull of the images over the positive and the negative branch.
+  double nxl = INFINITY, nxu = -INFINITY, nyl = INFINITY, nyu = -INFINITY;
+  for (int sign : {1, -1}) {
+    double al = sign > 0 ? xl : -xu, au = sign > 0 ? xu : -xl;   // x as |x|
+    double bl = sign > 0 ? yl : -yu, bu = sign > 0 ? yu : -yl;   // y as |y|
+    double rl, ru;
+    if (x == y) {
+      al = std::max(al, 1.0);
+      au = std::min(au, 1.0);
+      bl = std::max(bl, 1.0);
+      bu = std::min(bu, 1.0);
+    }
+    al = std::max(al, isInt_(x) ? 1.0 : 0.0);
+    bl = std::max(bl, isInt_(y) ? 1.0 : 0.0);
+    if (al > au || bl > bu || au <= 0.0 || bu <= 0.0) continue;
+    recipBnds_(al, au, rl, ru);
+    bl = std::max(bl, rl);
+    bu = std::min(bu, ru);
+    roundIntBnds_(y, bl, bu);
+    if (bl > bu || bu <= 0.0) continue;
+    recipBnds_(bl, bu, rl, ru);
+    al = std::max(al, rl);
+    au = std::min(au, ru);
+    roundIntBnds_(x, al, au);
+    if (al > au) continue;
+    if (sign < 0) {
+      const double sa = al, sb = bl;
+      al = -au; au = -sa;
+      bl = -bu; bu = -sb;
+    }
+    nxl = std::min(nxl, al);
+    nxu = std::max(nxu, au);
+    nyl = std::min(nyl, bl);
+    nyu = std::max(nyu, bu);
   }
-  if (updatePBnds_((VariablePtr) cd->ov, lo, hi, changed) < 0) {
-    return true;
+  if (x == y) {
+    nxl = nyl = std::max(nxl, nyl);
+    nxu = nyu = std::min(nxu, nyu);
   }
-  // y -> x (y bounds re-read: they may just have been tightened)
-  if (!recipRange_(cd->ov->getLb(), cd->ov->getUb(), lo, hi)) {
-    return true;
-  }
-  if (updatePBnds_((VariablePtr) cd->iv, lo, hi, changed) < 0) {
-    return true;
+  if (nxl > nxu) return true;
+
+  if (!rel) {
+    if (x->getLb() < nxl || x->getUb() > nxu) {
+      x->setLb_(nxl);
+      x->setUb_(nxu);
+      ++pStats_.vBnd;
+      *changed = true;
+    }
+    if (y->getLb() < nyl || y->getUb() > nyu) {
+      y->setLb_(nyl);
+      y->setUb_(nyu);
+      ++pStats_.vBnd;
+      *changed = true;
+    }
+  } else {
+    if (modProb_) {
+      applyNodeBnds_(x, p_, nxl, nxu, *pm, changed);
+      applyNodeBnds_(y, p_, nyl, nyu, *pm, changed);
+    }
+    if (modRel_) {
+      applyNodeBnds_(rx, rel, nxl, nxu, *rm, changed);
+      applyNodeBnds_(ry, rel, nyl, nyu, *rm, changed);
+    }
   }
   return false;
-}
-
-int RecipHandler::updatePBnds_(VariablePtr p, double newlb, double newub,
-                               bool *changed)
-{
-  double lb, ub;
-
-  if (p->getType() == Binary || p->getType() == ImplBin ||
-      p->getType() == Integer || p->getType() == ImplInt) {
-    newlb = std::ceil(newlb - eTol_);
-    newub = std::floor(newub + eTol_);
-  }
-
-  lb = std::max(p->getLb(), newlb);
-  ub = std::min(p->getUb(), newub);
-  if (lb > ub + eTol_) {
-    return -1;
-  }
-  if (ub - lb <= vTol_) {   // treat nearly equal bounds as fixed
-    lb = ub = 0.5 * (lb + ub);
-  }
-
-  if (lb != p->getLb() || ub != p->getUb()) {
-    p->setLb_(lb);
-    p->setUb_(ub);
-    *changed = true;
-    ++pStats_.vBnd;
-  }
-  return 0;
 }
 
 bool RecipHandler::varBndsFromCons_(bool *changed)
@@ -491,9 +631,21 @@ SolveStatus RecipHandler::presolve(PreModQ *, bool *changed, Solution **)
   return Finished;
 }
 
-bool RecipHandler::presolveNode(RelaxationPtr, NodePtr, SolutionPoolPtr,
-                                ModVector &, ModVector &)
+bool RecipHandler::presolveNode(RelaxationPtr rel, NodePtr, SolutionPoolPtr,
+                                ModVector &p_mods, ModVector &r_mods)
 {
+  for (unsigned pass = 0; pass < 32; ++pass) {
+    bool changed = false;
+    for (RecipConsPtr cd : consd_) {
+      if (propRecipBnds_(cd, &changed, rel, &p_mods, &r_mods)) return true;
+    }
+    if (!changed) break;
+  }
+  if (modRel_) {
+    for (RecipConsPtr cd : consd_) {
+      if (relaxRecip_(*cd, rel, false, &r_mods)) return true;
+    }
+  }
   return false;
 }
 

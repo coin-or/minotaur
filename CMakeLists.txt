@@ -897,6 +897,14 @@ endif()
 if (MNTR_INSTALL_RPATH)
   list(REMOVE_DUPLICATES MNTR_INSTALL_RPATH)
 endif()
+## Treat third-party headers as system headers so their warnings are hidden
+## (our own sources keep full warnings). Must come before add_subdirectory(src).
+if (LINK_ASL)
+  include_directories(SYSTEM ${ASL_INC_DIR_F})
+endif()
+if (LINK_OSI OR LINK_CLP)
+  include_directories(SYSTEM ${OSI_INC_DIR_F} ${CLP_INC_DIR_F})
+endif()
 ###########################################################################
 ## Compile the source and interfaces to various libraries
 ###########################################################################
