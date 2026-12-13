@@ -432,6 +432,7 @@ void PowHandler::addConstraint(ConstraintPtr newcon,
                                char sense)
 {
   assert(sense == 'E');   // transformed problem has only equalities
+  (void) sense;
   assert(std::fabs(degree) > 1e-9);
   Handler::addConstraint(newcon);
 
